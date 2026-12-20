@@ -28,16 +28,6 @@ def simulate(
     *,
     resource_arns: list[str] | None = None,
 ) -> dict[str, bool]:
-    """Simulate whether ``source_arn`` may perform ``actions``.
-
-    Returns a mapping of action name -> allowed (bool). Uses
-    ``iam:SimulatePrincipalPolicy`` with pagination so large action lists are
-    handled in one logical call.
-
-    Raises :class:`SimulateNotAllowedError` if the caller itself lacks
-    permission to run the simulation, and :class:`AWSUnavailableError` when
-    offline or credential-less.
-    """
     client = make_client("iam", session=session)
     resource_arns = resource_arns or ["*"]
     results: dict[str, bool] = {}
@@ -80,14 +70,6 @@ def ensure_policy(
     *,
     account: str,
 ) -> str:
-    """Create the managed policy ``name`` and return its ARN.
-
-    If a policy with that name already exists it is left untouched and its ARN
-    is returned, so re-running ``doctor --fix`` is idempotent.
-
-    Raises :class:`IamWriteNotAllowedError` if the caller lacks IAM write
-    permissions, and :class:`AWSUnavailableError` when offline or credential-less.
-    """
     client = make_client("iam", session=session)
     arn = f"arn:aws:iam::{account}:policy/{name}"
     try:
@@ -106,14 +88,7 @@ def ensure_policy(
         raise
 
 
-def attach_policy(
-    session: boto3.session.Session, principal: Principal, policy_arn: str
-) -> None:
-    """Attach ``policy_arn`` to the user or role ``principal``.
-
-    Attaching an already-attached policy is a no-op on the AWS side, so this is
-    safe to re-run. Raises the same errors as :func:`ensure_policy`.
-    """
+def attach_policy(session: boto3.session.Session, principal: Principal, policy_arn: str) -> None:
     client = make_client("iam", session=session)
     try:
         if principal.type == "user":
@@ -142,6 +117,5 @@ def _offline_error() -> AWSUnavailableError:
 def _write_denied_error(action: str) -> IamWriteNotAllowedError:
     return IamWriteNotAllowedError(
         f"Not allowed to modify IAM: caller lacks {action}.",
-        hint="Ask an administrator to attach the ThingFlash policy "
-        "(see `thingflash permissions`).",
+        hint="Ask an administrator to attach the ThingFlash policy (see `thingflash permissions`).",
     )

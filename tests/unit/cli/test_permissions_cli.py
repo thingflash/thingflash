@@ -70,3 +70,42 @@ def test_doctor_fix_reports_write_denied_error(
     result = runner.invoke(app, ["doctor", "--fix", "--yes"])
     assert result.exit_code == 1
     assert "AWS_IAM_WRITE_DENIED" in result.stderr
+
+
+def test_permissions_template_prints_cloudformation() -> None:
+    result = runner.invoke(app, ["permissions", "--template"])
+    assert result.exit_code == 0
+    assert "AWS::IAM::ManagedPolicy" in result.stdout
+    assert "PrincipalName" in result.stdout
+
+
+def test_doctor_prints_quick_create_link_when_denied(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    url = "https://us-east-1.console.aws.amazon.com/cloudformation/home#/stacks/quickcreate?x=1"
+    monkeypatch.setattr(
+        doctor,
+        "run_checks",
+        lambda **k: [
+            doctor.Check("aws-permissions", doctor.FAIL, "2 denied", fixable=True, url=url)
+        ],
+    )
+    result = runner.invoke(app, ["doctor"])
+    assert result.exit_code == 1
+    assert url in result.stdout
+    assert "thingflash doctor --fix" in result.stdout
+
+
+def test_doctor_json_includes_fix_url(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        doctor,
+        "run_checks",
+        lambda **k: [doctor.Check("aws-permissions", doctor.FAIL, "denied", fixable=True, url="u")],
+    )
+    result = runner.invoke(app, ["doctor", "-o", "json"])
+    assert result.exit_code == 1
+    data = json.loads(result.stdout)
+    assert data[0]["url"] == "u"
+    assert data[0]["fixable"] is True

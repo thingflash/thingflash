@@ -1,81 +1,76 @@
 from __future__ import annotations
 
 import json
-import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from thingflash.core.errors import AlreadyExistsError, NotFoundError, ValidationError
-
-REGISTRY_PATH = Path(".thingflash") / "registry.json"
-
-_THING_NAME_RE = re.compile(r"^[a-zA-Z0-9:_-]{1,128}$")
+from thingflash.core.constants import DEVICES_DIRNAME, REGISTRY_FILENAME, STATE_DIRNAME
+from thingflash.core.errors import NotFoundError
 
 
 @dataclass
 class Thing:
-    """A registered Thing (device)."""
-
-    name: str
+    name: str  # short name the user typed, e.g. sensor-01
+    thing_name: str = ""  # AWS thing name (prefixed), also the MQTT client ID
     thing_type: str | None = None
+    thing_arn: str = ""
+    thing_id: str = ""  # creation-unique ID AWS returned; proves this project created it
+    certificate_id: str = ""
+    certificate_arn: str = ""
+    groups: list[str] = field(default_factory=list)
+    files_dir: str = ""
+    created_at: str = ""
     cert_expiry: str | None = None
 
 
-def _validate_name(name: str) -> None:
-    if not _THING_NAME_RE.match(name):
-        raise ValidationError(
-            f"Invalid Thing name: {name!r}",
-            code="INVALID_NAME",
-            hint="Use 1-128 characters from a-z, A-Z, 0-9, colon, underscore, or hyphen.",
-        )
+def registry_path(root: Path | None = None) -> Path:
+    return (root or Path.cwd()) / STATE_DIRNAME / REGISTRY_FILENAME
 
 
-def _load() -> dict[str, Thing]:
-    if not REGISTRY_PATH.exists():
+def device_dir(name: str, root: Path | None = None) -> Path:
+    return (root or Path.cwd()) / STATE_DIRNAME / DEVICES_DIRNAME / name
+
+
+def _load(root: Path | None) -> dict[str, Thing]:
+    path = registry_path(root)
+    if not path.exists():
         return {}
-    raw = json.loads(REGISTRY_PATH.read_text())
+    raw = json.loads(path.read_text())
     return {name: Thing(**data) for name, data in raw.items()}
 
 
-def _save(things: dict[str, Thing]) -> None:
-    REGISTRY_PATH.parent.mkdir(parents=True, exist_ok=True)
-    REGISTRY_PATH.write_text(
-        json.dumps({name: asdict(thing) for name, thing in things.items()}, indent=2)
-    )
+def _save(things: dict[str, Thing], root: Path | None) -> None:
+    path = registry_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({n: asdict(t) for n, t in sorted(things.items())}, indent=2))
 
 
-def list_things() -> list[Thing]:
-    """Return all registered Things, ordered by name."""
-    things = _load()
+def list_things(root: Path | None = None) -> list[Thing]:
+    things = _load(root)
     return [things[name] for name in sorted(things)]
 
 
-def create_thing(name: str, thing_type: str | None = None) -> Thing:
-    """Register a Thing. Idempotent: creating an existing Thing is an error only
-    when the requested type conflicts."""
-    _validate_name(name)
-    things = _load()
-    existing = things.get(name)
-    if existing is not None:
-        if thing_type is not None and existing.thing_type != thing_type:
-            raise AlreadyExistsError(
-                f"Thing {name!r} already exists with a different type.",
-                hint="Delete it first or use the existing type.",
-            )
-        return existing
-    thing = Thing(name=name, thing_type=thing_type)
-    things[name] = thing
-    _save(things)
+def get_thing(name: str, root: Path | None = None) -> Thing:
+    thing = _load(root).get(name)
+    if thing is None:
+        raise NotFoundError(
+            f"Device {name!r} is not part of this project.",
+            hint="Run `thingflash things list` to see this project's devices.",
+        )
     return thing
 
 
-def delete_thing(name: str) -> None:
-    """Remove a Thing from the registry."""
-    things = _load()
-    if name not in things:
-        raise NotFoundError(
-            f"Thing {name!r} is not registered.",
-            hint="Run `thingflash things list` to see registered Things.",
-        )
-    del things[name]
-    _save(things)
+def find_thing(name: str, root: Path | None = None) -> Thing | None:
+    return _load(root).get(name)
+
+
+def save_thing(thing: Thing, root: Path | None = None) -> None:
+    things = _load(root)
+    things[thing.name] = thing
+    _save(things, root)
+
+
+def remove_thing(name: str, root: Path | None = None) -> None:
+    things = _load(root)
+    things.pop(name, None)
+    _save(things, root)

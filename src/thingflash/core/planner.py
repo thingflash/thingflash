@@ -2,22 +2,31 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from thingflash.core import naming
 from thingflash.core.manifest import Manifest
 
 CREATE = "create"
 UPDATE = "update"
 DELETE = "delete"
 NOOP = "noop"
+FORGET = "forget"  # in local state but not this project's: dropped from state, never deleted
 
-_OP_PREFIX = {CREATE: "+", UPDATE: "~", DELETE: "-", NOOP: " "}
+_OP_PREFIX = {CREATE: "+", UPDATE: "~", DELETE: "-", NOOP: " ", FORGET: "x"}
+
+
+THING_TYPE = "IoT::ThingType"
+THING_GROUP = "IoT::ThingGroup"
+POLICY = "IoT::Policy"
 
 
 @dataclass(frozen=True)
 class Resource:
-    """A single managed resource (fake stand-in for a CloudFormation/IoT resource)."""
-
     type: str
     name: str
+    arn: str = field(default="", compare=False)
+    fingerprint: str = field(default="", compare=False)
+    status: str = field(default="", compare=False)
+    resource_id: str = field(default="", compare=False)  # creation-unique ID from AWS
 
 
 @dataclass
@@ -46,39 +55,57 @@ class Plan:
 
 
 def desired_resources(manifest: Manifest) -> list[Resource]:
-    """Derive the set of resources the manifest asks for."""
-    name = manifest.metadata.name
-    resources = [Resource("IoT::ThingType", manifest.fleet.thing_type)]
-    resources += [Resource("IoT::ThingGroup", group) for group in manifest.fleet.groups]
-    resources.append(Resource("IoT::Policy", f"{name}-device-policy"))
+    prefix = manifest.prefix
+    resources = [Resource(THING_TYPE, naming.thing_type_name(prefix, manifest.fleet.thing_type))]
+    resources += [
+        Resource(THING_GROUP, naming.thing_group_name(prefix, group))
+        for group in manifest.fleet.groups
+    ]
+    resources.append(
+        Resource(
+            POLICY,
+            naming.policy_name(prefix),
+            fingerprint=naming.policy_fingerprint(
+                prefix, manifest.mqtt.topics, manifest.mqtt.subscribe
+            ),
+        )
+    )
     return resources
 
 
 def security_warnings(manifest: Manifest) -> list[str]:
-    """Emit plan warnings for insecure choices (wildcards, weak policy mode)."""
     warnings: list[str] = []
-    for topic in manifest.mqtt.topics.values():
-        if "+" in topic or "#" in topic:
-            warnings.append(f"Wildcard MQTT topic grants broad access: {topic}")
-    if manifest.fleet.policies.mode != "least-privilege":
-        warnings.append(
-            f"IoT policy mode is '{manifest.fleet.policies.mode}', not least-privilege."
-        )
+    if not manifest.mqtt.topics:
+        warnings.append("No mqtt.topics: devices can connect but not publish or subscribe.")
     return warnings
 
 
 def build_plan(manifest: Manifest, current: list[Resource]) -> Plan:
-    """Diff desired vs current resources into an ordered plan."""
     desired = desired_resources(manifest)
-    current_set = set(current)
+    current_by_key = {(r.type, r.name): r for r in current}
     desired_set = set(desired)
 
     actions: list[Action] = []
     for resource in desired:
-        op = NOOP if resource in current_set else CREATE
+        existing = current_by_key.get((resource.type, resource.name))
+        if existing is None or existing.status:
+            op = CREATE
+        elif resource.fingerprint and existing.fingerprint != resource.fingerprint:
+            op = UPDATE
+        else:
+            op = NOOP
         actions.append(Action(op, resource.type, resource.name))
+    warnings = security_warnings(manifest)
     for resource in current:
-        if resource not in desired_set:
+        if resource in desired_set:
+            continue
+        if naming.owns(manifest.prefix, resource.name):
             actions.append(Action(DELETE, resource.type, resource.name))
+        else:
+            actions.append(Action(FORGET, resource.type, resource.name))
+            warnings.append(
+                f"{resource.type} {resource.name} has no '{manifest.prefix}-' prefix: it is only "
+                "removed from local state and never deleted in AWS."
+            )
 
-    return Plan(actions=actions, warnings=security_warnings(manifest))
+    return Plan(actions=actions, warnings=warnings)

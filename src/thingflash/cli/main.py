@@ -43,12 +43,10 @@ def main(
         callback=_version_callback,
         is_eager=True,
     ),
-) -> None:
-    """ThingFlash command-line interface."""
+) -> None: ...
 
 
 def entrypoint() -> None:
-    """Console-script entry point: run the app and translate ThingFlash errors."""
     try:
         app()
     except ThingFlashError as e:

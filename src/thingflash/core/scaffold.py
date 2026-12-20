@@ -18,17 +18,17 @@ from thingflash.core.constants import (
     STATE_DIRNAME,
 )
 from thingflash.core.errors import AlreadyExistsError, ValidationError
+from thingflash.core.naming import generate_prefix
 
 
 @dataclass
 class ProjectConfig:
-    """Answers collected from `init` prompts or CLI flags."""
-
     name: str
     region: str = DEFAULT_REGION
     thing_type: str = DEFAULT_THING_TYPE
     environment: str = DEFAULT_ENVIRONMENT
     profile: str = DEFAULT_PROFILE
+    prefix: str | None = None
 
     def validate(self) -> None:
         if not _NAME_RE.match(self.name):
@@ -59,8 +59,6 @@ class ProjectConfig:
 
 @dataclass
 class ScaffoldResult:
-    """Summary of what `init` created/updated on disk."""
-
     project: str
     manifest_path: str
     state_dir: str
@@ -70,13 +68,13 @@ class ScaffoldResult:
 
 
 def render_manifest(config: ProjectConfig) -> str:
-    """Return the YAML manifest text for ``config``. Pure, no IO."""
     return _MANIFEST_TEMPLATE.format(
         name=config.name,
         environment=config.environment,
         region=config.region,
         profile=config.profile,
         thing_type=config.thing_type,
+        prefix=config.prefix or generate_prefix(config.name),
     )
 
 
@@ -86,7 +84,6 @@ def init_project(
     root: Path | None = None,
     force: bool = False,
 ) -> ScaffoldResult:
-    """Scaffold a project under ``root`` (defaults to the current directory)."""
     config.validate()
     root = root or Path.cwd()
     manifest_path = root / MANIFEST_FILENAME
@@ -148,5 +145,4 @@ def _ensure_gitignore(root: Path, *, result: ScaffoldResult) -> None:
 
 
 def to_dict(result: ScaffoldResult) -> dict[str, object]:
-    """Serialize a ScaffoldResult (used for JSON output)."""
     return asdict(result)
