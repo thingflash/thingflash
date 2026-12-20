@@ -30,17 +30,14 @@ def render(data: Any, fmt: OutputFormat, table_columns: Sequence[str] | None = N
 def render_things(
     things: Any, fmt: OutputFormat, table_columns: Sequence[str] | None = None
 ) -> None:
-    """Render a list of Things as JSON or a table."""
     render(things, fmt, table_columns=table_columns)
 
 
 def success(message: str) -> None:
-    """Emit a success message to stderr so JSON stdout stays pure."""
     econsole.print(f"[green]{message}[/green]")
 
 
-def render_init_result(result: Any, fmt: OutputFormat) -> None:
-    """Render the outcome of `thingflash init`."""
+def render_init_result(result: Any, fmt: OutputFormat, *, next_steps: bool = True) -> None:
     if fmt == OutputFormat.json:
         render(result, fmt)
         return
@@ -52,6 +49,8 @@ def render_init_result(result: Any, fmt: OutputFormat) -> None:
         console.print(f"  [yellow]update[/yellow]  {path}")
     for path in result.skipped:
         console.print(f"  [dim]skip  [/dim]  {path}")
+    if not next_steps:
+        return
     console.print(
         "\nNext: [cyan]thingflash doctor[/cyan] -> "
         "[cyan]thingflash validate[/cyan] -> "
@@ -60,7 +59,6 @@ def render_init_result(result: Any, fmt: OutputFormat) -> None:
 
 
 def error(err: Any) -> None:
-    """Render a ThingFlashError to stderr (code + message + optional hint)."""
     econsole.print(f"[red]Error: [{err.code}] {err.message}[/red]")
     if getattr(err, "hint", None):
         econsole.print(f"[yellow]Hint: {err.hint}[/yellow]")
@@ -78,6 +76,8 @@ def render_doctor(checks: Any, fmt: OutputFormat) -> None:
     if fmt == OutputFormat.json:
         render(checks, fmt)
         return
+    if not checks:
+        return
     table = Table("Check", "Status", "Detail")
     styles = {"ok": "green", "warn": "yellow", "fail": "red"}
     for check in checks:
@@ -88,11 +88,6 @@ def render_doctor(checks: Any, fmt: OutputFormat) -> None:
 
 
 def render_permissions(document: dict[str, Any], policy_name: str, fmt: OutputFormat) -> None:
-    """Print the IAM policy document and copy-paste commands to attach it.
-
-    In JSON mode only the raw policy is emitted on stdout, so it pipes cleanly
-    into a file (e.g. `thingflash permissions -o json > policy.json`).
-    """
     if fmt == OutputFormat.json:
         print(json.dumps(document, indent=2))
         return
@@ -121,7 +116,6 @@ def render_permissions(document: dict[str, Any], policy_name: str, fmt: OutputFo
 
 
 def render_permission_fix(fix: Any, fmt: OutputFormat) -> None:
-    """Report the result of `thingflash doctor --fix`."""
     if fmt == OutputFormat.json:
         render(fix, fmt)
         return
@@ -149,46 +143,119 @@ def render_plan(plan: Any, fmt: OutputFormat) -> None:
         console.print(f"\nPlan: [bold]{len(plan.changes)}[/bold] change(s).")
 
 
+def render_target(target: Any, prefix: str) -> None:
+    profile = target.profile or "default"
+    console.print(
+        f"[bold]AWS account[/bold] {target.account}  [bold]identity[/bold] {target.principal}  "
+        f"[bold]region[/bold] {target.region}  [bold]profile[/bold] {profile}"
+    )
+    console.print(f"[bold]Project prefix[/bold] [cyan]{prefix}[/cyan]\n")
+
+
 def render_apply(result: Any, fmt: OutputFormat) -> None:
     if fmt == OutputFormat.json:
-        render({"applied": result.applied, "changes": result.plan.changes}, fmt)
+        render(
+            {
+                "applied": result.applied,
+                "changes": result.plan.changes,
+                "forgotten": result.forgotten,
+            },
+            fmt,
+        )
         return
-    # The plan was already rendered before confirmation; only summarize here.
+    for resource in result.forgotten:
+        econsole.print(f"[yellow]Removed from local state only: {resource.name}[/yellow]")
     if result.plan.has_changes:
         console.print(
             f"\n[bold green]Apply complete.[/bold green] {len(result.plan.changes)} change(s)."
         )
+    console.print("Next: [cyan]thingflash things create <device-name>[/cyan]")
 
 
-def render_destroy_preview(applied: Any, fmt: OutputFormat) -> None:
-    if fmt == OutputFormat.json or not applied:
+def render_destroy_preview(applied: Any, things: Any, fmt: OutputFormat) -> None:
+    if fmt == OutputFormat.json:
         return
-    console.print("[bold]The following resources will be destroyed:[/bold]")
+    console.print("[bold]The following will be deleted from AWS:[/bold]")
+    for thing in things:
+        console.print(f"  [red]-[/red] IoT::Thing  {thing.thing_name}  (+ certificate)")
     for resource in applied:
         console.print(f"  [red]-[/red] {resource.type}  {resource.name}")
 
 
-def render_status(applied: Any, fmt: OutputFormat) -> None:
+def render_status(prefix: str, applied: Any, things: Any, fmt: OutputFormat) -> None:
     if fmt == OutputFormat.json:
-        render(applied, fmt)
+        render({"prefix": prefix, "resources": applied, "things": things}, fmt)
         return
-    if not applied:
+    console.print(f"Project prefix: [cyan]{prefix}[/cyan]")
+    if not applied and not things:
         console.print("[dim]Nothing deployed yet. Run `thingflash apply`.[/dim]")
         return
-    table = Table("Resource Type", "Name")
+    table = Table("Resource Type", "Name", "Status")
     for resource in applied:
-        table.add_row(resource.type, resource.name)
+        table.add_row(resource.type, resource.name, resource.status or "applied")
+    for thing in things:
+        table.add_row("IoT::Thing", thing.thing_name, f"device '{thing.name}'")
     console.print(table)
 
 
-def render_destroy(removed: Any, fmt: OutputFormat) -> None:
+def render_destroy(result: Any, fmt: OutputFormat) -> None:
     if fmt == OutputFormat.json:
-        render({"removed": removed}, fmt)
+        render(result, fmt)
         return
-    if not removed:
+    if not result.removed and not result.pending:
         console.print("[dim]Nothing to destroy.[/dim]")
         return
-    console.print(f"[bold]Destroyed[/bold] {len(removed)} resource(s).")
+    for item in result.removed:
+        console.print(f"  [red]deleted[/red]  {item}")
+    console.print(f"[bold]Destroyed[/bold] {len(result.removed)} resource(s).")
+    for resource in result.pending:
+        console.print(
+            f"[yellow]{resource.type} {resource.name} is deprecated; AWS only allows deleting it "
+            "5 minutes later. Run `thingflash destroy` again then.[/yellow]"
+        )
+
+
+def render_device(info: Any, fmt: OutputFormat) -> None:
+    if fmt == OutputFormat.json:
+        render(
+            {
+                "thing": info.thing,
+                "endpoint": info.endpoint,
+                "topics": info.topics,
+                "files": {k: f"{info.thing.files_dir}/{v}" for k, v in info.files.items()},
+            },
+            fmt,
+        )
+        return
+    thing = info.thing
+    console.print(f"[bold green]Created device[/bold green] [bold]{thing.thing_name}[/bold]")
+    console.print(f"  certificate  {thing.certificate_id[:16]}… (active)")
+    console.print(f"  groups       {', '.join(thing.groups)}")
+    console.print(f"  endpoint     {info.endpoint}:8883")
+    console.print(f"  client ID    {thing.thing_name}")
+    for key, topic in info.topics.items():
+        console.print(f"  topic        {key}: {topic}")
+    console.print(f"\n[bold]Credentials downloaded to[/bold] {thing.files_dir}/")
+    for name in info.files.values():
+        console.print(f"  {name}")
+    console.print("  device.json")
+    console.print(
+        "[yellow]private.pem.key is the device's secret and cannot be downloaded again. "
+        "Copy it to the device and never commit it.[/yellow]"
+    )
+    console.print(f"\nNext: [cyan]thingflash mqtt test {thing.name}[/cyan]")
+
+
+def render_mqtt_check(result: Any, fmt: OutputFormat) -> None:
+    if fmt == OutputFormat.json:
+        render(result, fmt)
+        return
+    console.print(f"Device [bold]{result.client_id}[/bold] → {result.endpoint}:8883")
+    for step in result.steps:
+        mark = "[green]✓[/green]" if step.ok else "[red]✗[/red]"
+        console.print(f"  {mark} {step.name:<16} {step.detail}")
+    if result.ok:
+        console.print("[bold green]MQTT works end to end.[/bold green]")
 
 
 def confirm_or_exit(question: str, *, yes: bool) -> None:

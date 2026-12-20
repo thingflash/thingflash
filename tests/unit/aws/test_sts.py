@@ -43,9 +43,7 @@ def test_parse_principal_user_with_path() -> None:
 
 
 def test_parse_principal_assumed_role() -> None:
-    principal = sts.parse_principal(
-        "arn:aws:sts::123456789012:assumed-role/DeployRole/session-42"
-    )
+    principal = sts.parse_principal("arn:aws:sts::123456789012:assumed-role/DeployRole/session-42")
     assert principal is not None
     assert principal.type == "role"
     assert principal.name == "DeployRole"

@@ -4,11 +4,19 @@ import re
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from pydantic.alias_generators import to_camel
 
 from thingflash.core.constants import ENVIRONMENTS, MANIFEST_FILENAME
-from thingflash.core.errors import ManifestValidationError
+from thingflash.core.errors import ManifestValidationError, ThingFlashError
+from thingflash.core.naming import PREFIX_RE
 
 API_VERSION = "thingflash.com/v1"
 KIND = "IoTProject"
@@ -25,6 +33,15 @@ class _Base(BaseModel):
 class Metadata(_Base):
     name: str
     environment: str = "development"
+    # Unique per project; prefixes every AWS resource name and MQTT topic.
+    prefix: str | None = None
+
+    @field_validator("prefix")
+    @classmethod
+    def _check_prefix(cls, value: str | None) -> str | None:
+        if value is not None and not PREFIX_RE.match(value):
+            raise ValueError("must look like tf-<name>-<id>, e.g. tf-greenhouse-a1b2c3")
+        return value
 
     @field_validator("environment")
     @classmethod
@@ -58,6 +75,16 @@ class Fleet(_Base):
 
 class MQTT(_Base):
     topics: dict[str, str] = Field(default_factory=dict)
+    # Topic keys the device subscribes to (cloud -> device). Every other topic is
+    # publish-only for the device (device -> cloud).
+    subscribe: list[str] = Field(default_factory=lambda: ["commands"])
+
+    @model_validator(mode="after")
+    def _check_subscribe(self) -> MQTT:
+        unknown = [k for k in self.subscribe if k not in self.topics]
+        if unknown and self.subscribe != ["commands"]:
+            raise ValueError(f"subscribe lists unknown topic keys: {', '.join(unknown)}")
+        return self
 
 
 class Manifest(_Base):
@@ -67,6 +94,33 @@ class Manifest(_Base):
     aws: AWS
     fleet: Fleet
     mqtt: MQTT = Field(default_factory=MQTT)
+
+    @model_validator(mode="after")
+    def _check_device_isolation(self) -> Manifest:
+        # Fail closed at validation time, before plan/apply can reach AWS.
+        if self.fleet.policies.mode != "least-privilege":
+            raise ValueError("fleet.policies.mode: only 'least-privilege' is supported")
+        if self.metadata.prefix is not None:
+            from thingflash.core import naming
+
+            try:
+                naming.project_topics(self.metadata.prefix, self.mqtt.topics)
+            except ThingFlashError as exc:
+                raise ValueError(f"mqtt.topics: {exc.message}") from exc
+        return self
+
+    @property
+    def prefix(self) -> str:
+        if self.metadata.prefix is None:
+            from thingflash.core.naming import generate_prefix
+
+            raise ManifestValidationError(
+                "metadata.prefix is missing. ThingFlash needs a unique prefix per project "
+                "to keep its resources and MQTT topics apart from other devices.",
+                code="MANIFEST_NO_PREFIX",
+                hint=f"Add `prefix: {generate_prefix(self.metadata.name)}` under metadata.",
+            )
+        return self.metadata.prefix
 
     @field_validator("api_version")
     @classmethod
@@ -84,7 +138,6 @@ class Manifest(_Base):
 
 
 def load_manifest(path: Path | None = None) -> Manifest:
-    """Load and validate the manifest at ``path`` (default: ./thingflash.yaml)."""
     path = path or Path(MANIFEST_FILENAME)
     if not path.exists():
         raise ManifestValidationError(
