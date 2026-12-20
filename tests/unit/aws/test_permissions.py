@@ -4,11 +4,7 @@ from thingflash.aws import permissions
 def test_policy_document_covers_all_required_actions() -> None:
     document = permissions.build_policy_document()
     assert document["Version"] == "2012-10-17"
-    granted = {
-        action
-        for statement in document["Statement"]
-        for action in statement["Action"]
-    }
+    granted = {action for statement in document["Statement"] for action in statement["Action"]}
     assert granted == set(permissions.REQUIRED_ACTIONS) | set(permissions.DIAGNOSTICS_ACTIONS)
 
 

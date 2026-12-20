@@ -1,12 +1,42 @@
 from __future__ import annotations
 
 IOT_ACTIONS = [
-    "iot:CreateThing",
-    "iot:CreateKeysAndCertificate",
+    # thing types, groups, policy (`apply` / `destroy`)
+    "iot:CreateThingType",
+    "iot:DescribeThingType",
+    "iot:DeprecateThingType",
+    "iot:DeleteThingType",
+    "iot:CreateThingGroup",
+    "iot:DescribeThingGroup",
+    "iot:DeleteThingGroup",
     "iot:CreatePolicy",
+    "iot:GetPolicy",
+    "iot:CreatePolicyVersion",
+    "iot:ListPolicyVersions",
+    "iot:DeletePolicyVersion",
+    "iot:DeletePolicy",
+    "iot:ListTargetsForPolicy",
+    "iot:TagResource",
+    "iot:ListTopicRules",
+    # devices (`things create` / `things delete`)
+    "iot:CreateThing",
+    "iot:DescribeThing",
+    "iot:DeleteThing",
+    "iot:AddThingToThingGroup",
+    "iot:RemoveThingFromThingGroup",
+    "iot:CreateKeysAndCertificate",
+    "iot:DescribeCertificate",
+    "iot:UpdateCertificate",
+    "iot:DeleteCertificate",
     "iot:AttachPolicy",
+    "iot:DetachPolicy",
+    "iot:ListAttachedPolicies",
     "iot:AttachThingPrincipal",
+    "iot:DetachThingPrincipal",
+    "iot:ListPrincipalThings",
     "iot:DescribeEndpoint",
+    # `mqtt test` sends one command to the device's own topic
+    "iot:Publish",
 ]
 
 IAM_ROLE_ACTIONS = [
@@ -35,9 +65,7 @@ ACTION_GROUPS: dict[str, list[str]] = {
     "cloudformation": CLOUDFORMATION_ACTIONS,
 }
 
-REQUIRED_ACTIONS: list[str] = [
-    action for actions in ACTION_GROUPS.values() for action in actions
-]
+REQUIRED_ACTIONS: list[str] = [action for actions in ACTION_GROUPS.values() for action in actions]
 
 DIAGNOSTICS_ACTIONS = ["iam:SimulatePrincipalPolicy"]
 POLICY_NAME = "ThingFlashDeploy"
@@ -50,16 +78,6 @@ _SID_BY_GROUP: dict[str, str] = {
 
 
 def build_policy_document() -> dict[str, object]:
-    """Return a least-privilege IAM policy document granting REQUIRED_ACTIONS.
-
-    One ``Allow`` statement per capability group so denials map back to a
-    recognisable Sid. ``Resource`` is ``*``: the actions here create the very
-    resources ThingFlash manages, so their ARNs are not known ahead of time.
-
-    A trailing ``ThingFlashDiagnostics`` statement grants
-    ``iam:SimulatePrincipalPolicy`` so ``thingflash doctor`` can self-check the
-    other actions against the very identity this policy is attached to.
-    """
     statements: list[dict[str, object]] = [
         {
             "Sid": _SID_BY_GROUP[group],
