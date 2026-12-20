@@ -1,5 +1,3 @@
-# thingflash.yaml — ThingFlash project manifest
-# Docs: https://github.com/thingflash/thingflash/blob/main/docs/manifest-reference.md
 apiVersion: thingflash.com/v1
 kind: IoTProject
 

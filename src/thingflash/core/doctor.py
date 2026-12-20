@@ -1,19 +1,20 @@
 from __future__ import annotations
 
 import os
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 import boto3
 
-from thingflash.aws import iam, permissions, sts
+from thingflash.aws import bootstrap, iam, permissions, sts
 from thingflash.aws.session import (
     AWSConfigError,
     AWSUnavailableError,
     SimulateNotAllowedError,
     build_session,
 )
+from thingflash.core import tools
+from thingflash.core.checks import Check
 from thingflash.core.constants import (
     DEFAULT_REGION,
     FAIL,
@@ -24,15 +25,10 @@ from thingflash.core.constants import (
 )
 from thingflash.core.manifest import Manifest, load_manifest
 
+__all__ = ["Check", "FAIL", "OK", "WARN"]
+
 _MAX_DENIED_SHOWN = 5
-
-
-@dataclass
-class Check:
-    name: str
-    status: str
-    detail: str
-    hint: str | None = None
+_SSO_ROLE_PREFIX = "AWSReservedSSO_"
 
 
 @dataclass
@@ -43,8 +39,6 @@ class _AwsTarget:
 
 @dataclass
 class PermissionFix:
-    """Outcome of attaching the ThingFlash policy to the caller."""
-
     principal_type: str
     principal_name: str
     policy_name: str
@@ -60,17 +54,32 @@ def run_checks(
 ) -> list[Check]:
     root = root or Path.cwd()
     manifest, manifest_check = _check_manifest(root)
-    checks = [_check_python(), manifest_check, _check_state_dir(root)]
+    checks = [*tools.check_tools(), manifest_check, _check_state_dir(root)]
 
     if skip_aws:
         checks.append(Check("aws", WARN, "AWS checks skipped (--skip-aws)."))
         return checks
 
+    checks.extend(check_aws(root, profile=profile, region=region, manifest=manifest))
+    return checks
+
+
+def check_aws(
+    root: Path | None = None,
+    *,
+    profile: str | None = None,
+    region: str | None = None,
+    manifest: Manifest | None = None,
+) -> list[Check]:
+    if manifest is None:
+        manifest, _ = _check_manifest(root or Path.cwd())
     target = _resolve_aws_target(manifest, profile, region)
     identity_check, session, identity = _check_aws_identity(target)
-    checks.append(identity_check)
-    checks.append(_check_aws_permissions(session, identity))
-    return checks
+    return [identity_check, _check_aws_permissions(session, identity, target.region)]
+
+
+def find(checks: list[Check], name: str) -> Check | None:
+    return next((c for c in checks if c.name == name), None)
 
 
 def has_failures(checks: list[Check]) -> bool:
@@ -78,8 +87,11 @@ def has_failures(checks: list[Check]) -> bool:
 
 
 def permissions_denied(checks: list[Check]) -> bool:
-    """True if the AWS permission check failed (missing required actions)."""
     return any(c.name == "aws-permissions" and c.status == FAIL for c in checks)
+
+
+def permissions_need_fix(checks: list[Check]) -> bool:
+    return any(c.name == "aws-permissions" and (c.status == FAIL or c.fixable) for c in checks)
 
 
 def fix_permissions(
@@ -88,16 +100,6 @@ def fix_permissions(
     profile: str | None = None,
     region: str | None = None,
 ) -> PermissionFix:
-    """Create the ThingFlash managed policy and attach it to the caller.
-
-    Resolves profile/region the same way :func:`run_checks` does, then creates
-    (idempotently) and attaches the least-privilege policy built from
-    ``permissions.REQUIRED_ACTIONS``.
-
-    Raises :class:`AWSConfigError` if the identity cannot take a direct policy
-    attachment, :class:`IamWriteNotAllowedError` if the caller lacks IAM write
-    permissions, and :class:`AWSUnavailableError` when offline/credential-less.
-    """
     root = root or Path.cwd()
     manifest, _ = _check_manifest(root)
     target = _resolve_aws_target(manifest, profile, region)
@@ -122,11 +124,6 @@ def fix_permissions(
         policy_name=permissions.POLICY_NAME,
         policy_arn=policy_arn,
     )
-
-
-def _check_python() -> Check:
-    version = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
-    return Check("python", OK, f"Python {version}")
 
 
 def _check_manifest(root: Path) -> tuple[Manifest | None, Check]:
@@ -156,11 +153,8 @@ def _check_state_dir(root: Path) -> Check:
 def _resolve_aws_target(
     manifest: Manifest | None, cli_profile: str | None, cli_region: str | None
 ) -> _AwsTarget:
-    """Resolve profile/region with precedence: CLI > manifest > env > default."""
     profile = (
-        cli_profile
-        or (manifest.aws.profile if manifest else None)
-        or os.environ.get("AWS_PROFILE")
+        cli_profile or (manifest.aws.profile if manifest else None) or os.environ.get("AWS_PROFILE")
     )
     region = (
         cli_region
@@ -185,7 +179,9 @@ def _check_aws_identity(
 
 
 def _check_aws_permissions(
-    session: boto3.session.Session | None, identity: sts.Identity | None
+    session: boto3.session.Session | None,
+    identity: sts.Identity | None,
+    region: str | None = None,
 ) -> Check:
     if session is None or identity is None:
         return Check(
@@ -194,9 +190,29 @@ def _check_aws_permissions(
             "skipped: no verified AWS identity",
             hint="Resolve the aws-identity warning first.",
         )
+    if identity.arn.endswith(":root"):
+        return Check(
+            "aws-permissions",
+            WARN,
+            "using the account root user: every action is allowed",
+            hint="Root access keys are risky. Create an IAM user for ThingFlash and "
+            "run `thingflash init` again with its keys.",
+        )
+
+    fix_url, fix_hint = _fix_link(identity, region or DEFAULT_REGION)
     try:
         results = iam.simulate(session, identity.arn, permissions.REQUIRED_ACTIONS)
-    except (SimulateNotAllowedError, AWSUnavailableError) as exc:
+    except SimulateNotAllowedError:
+        return Check(
+            "aws-permissions",
+            WARN,
+            "cannot verify: this identity has no ThingFlash permissions yet "
+            "(iam:SimulatePrincipalPolicy denied)",
+            hint=fix_hint,
+            fixable=True,
+            url=fix_url,
+        )
+    except AWSUnavailableError as exc:
         return Check("aws-permissions", WARN, exc.message, hint=exc.hint)
 
     if not results:
@@ -216,12 +232,36 @@ def _check_aws_permissions(
             "aws-permissions",
             FAIL,
             f"{len(denied)} required action(s) denied: {preview}{suffix}",
-            hint="Run `thingflash permissions` for a ready-to-attach policy, "
-            "or `thingflash doctor --fix` to attach it automatically.",
+            hint=fix_hint,
+            fixable=True,
+            url=fix_url,
         )
     return Check("aws-permissions", OK, f"all {len(results)} required actions allowed")
 
 
+def _fix_link(identity: sts.Identity, region: str) -> tuple[str | None, str]:
+    principal = sts.parse_principal(identity.arn)
+    if principal is None:
+        return None, ("Attach the policy from `thingflash permissions` to this identity manually.")
+    if principal.type == "role" and principal.name.startswith(_SSO_ROLE_PREFIX):
+        return None, (
+            "This is an IAM Identity Center (SSO) role. Ask an administrator to add the "
+            "policy from `thingflash permissions` to your permission set."
+        )
+    if not bootstrap.hosted_template_matches():
+        # No verified hosted template: never hand out a link to an unchecked file.
+        return None, (
+            "As an AWS admin: save the template with "
+            "`thingflash permissions --template > thingflash-bootstrap.yaml`, open "
+            f"{bootstrap.create_stack_url(region)} → Upload a template file, and set "
+            f"PrincipalType={principal.type}, PrincipalName={principal.name}. "
+            "Or run `thingflash doctor --fix` if this identity can write IAM."
+        )
+    return bootstrap.quick_create_url(region, principal), (
+        "Open the link below as an AWS admin to attach the policy, "
+        "or run `thingflash doctor --fix` if this identity can write IAM."
+    )
+
+
 def _short_arn(arn: str) -> str:
-    """Return the resource portion of an ARN (e.g. ``user/alice``)."""
     return arn.rsplit(":", 1)[-1]

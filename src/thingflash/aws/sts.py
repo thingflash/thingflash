@@ -30,19 +30,11 @@ class Identity:
 
 @dataclass
 class Principal:
-    """An IAM entity a managed policy can be attached to."""
-
     type: str  # "user" | "role"
     name: str
 
 
 def parse_principal(arn: str) -> Principal | None:
-    """Resolve the attachable IAM entity from a caller ARN.
-
-    Handles IAM user/role ARNs and STS assumed-role ARNs. Returns ``None`` for
-    identities a policy cannot be attached to directly (e.g. the account root or
-    a federated user), so callers can fall back to manual instructions.
-    """
     resource = arn.split(":", 5)[-1]
     if resource.startswith("user/"):
         return Principal("user", resource.split("/")[-1])
@@ -56,11 +48,6 @@ def parse_principal(arn: str) -> Principal | None:
 
 
 def get_caller_identity(session: boto3.session.Session) -> Identity:
-    """Return the caller's :class:`Identity` via ``sts:GetCallerIdentity``.
-
-    Raises :class:`AWSUnavailableError` when offline or when credentials are
-    missing/invalid, so callers can degrade to a warning instead of crashing.
-    """
     client = make_client("sts", session=session)
     try:
         resp = client.get_caller_identity()
