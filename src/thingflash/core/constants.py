@@ -28,6 +28,9 @@ kind: IoTProject
 metadata:
   name: {name}
   environment: {environment}  # development | staging | production
+  # Unique project prefix: every AWS resource name and MQTT topic starts with it,
+  # so this project never touches other devices. Do not change after `apply`.
+  prefix: {prefix}
 
 aws:
   region: {region}
@@ -41,13 +44,20 @@ fleet:
     mode: least-privilege   # secure default, explicit for the user
 
 mqtt:
+  # Every topic is put under the project prefix and must contain {{thingName}}
+  # as a whole level, so each device only ever reaches its own topics.
   topics:
     telemetry: devices/{{thingName}}/telemetry
     status: devices/{{thingName}}/status
     commands: devices/{{thingName}}/commands
+  # Keys the device subscribes to (cloud -> device); all others are publish-only.
+  subscribe:
+    - commands
 """
 
 # State
 APPLIED_FILENAME = "applied.json"
+REGISTRY_FILENAME = "registry.json"
+DEVICES_DIRNAME = "devices"
 
 # Session

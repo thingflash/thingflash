@@ -2,30 +2,33 @@ from __future__ import annotations
 
 import os
 import re
-import sys
 from pathlib import Path
 
 import typer
 
-from thingflash.aws import permissions
-from thingflash.cli import output
+from thingflash.aws import bootstrap, permissions
+from thingflash.cli import output, setup
 from thingflash.cli.common import ExitCode, ManifestOption, OutputFormat, OutputOption, YesOption
-from thingflash.core import constants, doctor, executor, scaffold, state
+from thingflash.cli.output import console
+from thingflash.core import constants, doctor, executor, registry, scaffold, state, tools
 from thingflash.core.errors import ManifestValidationError, ThingFlashError
 from thingflash.core.manifest import Manifest, load_manifest
 from thingflash.core.scaffold import ProjectConfig
 
 
 def register(app: typer.Typer) -> None:
-    """Attach project-level commands to the root Typer app."""
-    app.command("init", help="Scaffold a new ThingFlash project in the current directory.")(init)
-    app.command("doctor", help="Check your environment and report problems.")(doctor_cmd)
+    app.command(
+        "init", help="Set up tools, AWS credentials, permissions and a new project (wizard)."
+    )(init)
+    app.command("doctor", help="Check tools, AWS credentials and permissions; help fix problems.")(
+        doctor_cmd
+    )
     app.command("permissions", help="Print the IAM policy ThingFlash needs.")(permissions_cmd)
     app.command("validate", help="Validate the manifest.")(validate_cmd)
     app.command("plan", help="Show what apply would change (no changes made).")(plan_cmd)
-    app.command("apply", help="Apply the manifest (fake: records to local state).")(apply_cmd)
-    app.command("status", help="Show currently deployed resources.")(status_cmd)
-    app.command("destroy", help="Tear down deployed resources.")(destroy_cmd)
+    app.command("apply", help="Create/update the project's IoT resources in AWS.")(apply_cmd)
+    app.command("status", help="Show the project's resources and devices.")(status_cmd)
+    app.command("destroy", help="Delete everything this project created in AWS.")(destroy_cmd)
 
 
 def init(
@@ -35,51 +38,108 @@ def init(
     environment: str | None = typer.Option(
         None, "--environment", "-e", help="development | staging | production."
     ),
-    profile: str = typer.Option(
-        constants.DEFAULT_PROFILE, "--profile", help="AWS credentials profile."
+    profile: str | None = typer.Option(
+        None, "--profile", help="AWS credentials profile. Default: default."
     ),
     force: bool = typer.Option(False, "--force", help="Overwrite an existing thingflash.yaml."),
+    skip_aws: bool = typer.Option(
+        False, "--skip-aws", help="Only create the project; skip AWS credential/permission setup."
+    ),
     yes: bool = YesOption,
     out: OutputFormat = OutputOption,
 ) -> None:
-    """Create thingflash.yaml + .thingflash/ and git-ignore the state directory."""
-    interactive = not yes and sys.stdin.isatty()
+    interactive = setup.is_interactive(yes=yes, out=out)
+    guided = interactive and not skip_aws
+    total = 4 if guided else 2
 
-    if name is None:
-        name = (
-            typer.prompt("Project name", default=_default_name())
-            if interactive
-            else _default_name()
-        )
-    if region is None:
-        default_region = os.environ.get("AWS_REGION") or os.environ.get(
-            "AWS_DEFAULT_REGION", constants.DEFAULT_REGION
-        )
-        region = (
-            typer.prompt("AWS region", default=default_region) if interactive else default_region
-        )
-    if thing_type is None:
-        thing_type = (
-            typer.prompt("Default Thing type", default=constants.DEFAULT_THING_TYPE)
-            if interactive
-            else constants.DEFAULT_THING_TYPE
-        )
-    if environment is None:
-        environment = (
-            typer.prompt("Environment", default=constants.DEFAULT_ENVIRONMENT)
-            if interactive
-            else constants.DEFAULT_ENVIRONMENT
-        )
+    # 1. Terminal tools -------------------------------------------------------
+    if out == OutputFormat.table:
+        setup.step(1, total, "Check terminal tools")
+        tool_checks = tools.check_tools()
+        output.render_doctor(tool_checks, out)
+        setup.offer_tool_installs(tool_checks, interactive=interactive)
+        setup.step(2, total, "Create the project")
 
-    config = ProjectConfig(
-        name=name,
-        region=region,
-        thing_type=thing_type,
-        environment=environment,
-        profile=profile,
+    # 2. Project files --------------------------------------------------------
+    manifest_path = Path.cwd() / constants.MANIFEST_FILENAME
+    if interactive and manifest_path.exists() and not force:
+        manifest = _load_or_exit(manifest_path)
+        console.print(
+            f"  [dim]Using existing {constants.MANIFEST_FILENAME} "
+            f"(project: {manifest.metadata.name}). Pass --force to recreate it.[/dim]"
+        )
+        region, profile = region or manifest.aws.region, profile or manifest.aws.profile
+    else:
+        config = _collect_project_config(
+            name, region, thing_type, environment, profile, interactive=interactive
+        )
+        region, profile = config.region, config.profile
+        result = scaffold.init_project(config, force=force)
+        output.render_init_result(result, out, next_steps=not guided)
+
+    if not guided:
+        return
+
+    # 3. AWS credentials ------------------------------------------------------
+    setup.step(3, total, f"Connect AWS (profile: {profile}, region: {region})")
+    if not setup.ensure_credentials(profile, region, interactive=True):
+        console.print("\nRun [cyan]thingflash init[/cyan] again once you have AWS credentials.")
+        return
+
+    # 4. IAM permissions ------------------------------------------------------
+    setup.step(4, total, "Check AWS permissions")
+    aws_checks = doctor.check_aws(profile=profile, region=region)
+    output.render_doctor(aws_checks, out)
+    while _credentials_rejected(aws_checks) and typer.confirm(
+        "AWS rejected these credentials. Enter the access key again?", default=True
+    ):
+        if not setup.prompt_access_keys(profile, region):
+            break
+        aws_checks = doctor.check_aws(profile=profile, region=region)
+        output.render_doctor(aws_checks, out)
+    perm = doctor.find(aws_checks, "aws-permissions")
+    if perm is not None and doctor.permissions_need_fix(aws_checks):
+        latest = setup.offer_permission_fix(
+            perm,
+            interactive=True,
+            recheck=lambda: doctor.check_aws(profile=profile, region=region),
+        )
+        aws_checks = [latest if c.name == "aws-permissions" else c for c in aws_checks]
+    setup.summarize(aws_checks)
+
+
+def _credentials_rejected(checks: list[doctor.Check]) -> bool:
+    identity = doctor.find(checks, "aws-identity")
+    return identity is not None and "rejected the credentials" in identity.detail
+
+
+def _collect_project_config(
+    name: str | None,
+    region: str | None,
+    thing_type: str | None,
+    environment: str | None,
+    profile: str | None,
+    *,
+    interactive: bool,
+) -> ProjectConfig:
+    def ask(value: str | None, prompt: str, default: str) -> str:
+        if value is not None:
+            return value
+        return str(typer.prompt(prompt, default=default)) if interactive else default
+
+    default_region = (
+        os.environ.get("AWS_REGION")
+        or os.environ.get("AWS_DEFAULT_REGION")
+        or constants.DEFAULT_REGION
     )
-    result = scaffold.init_project(config, force=force)
-    output.render_init_result(result, out)
+    default_profile = os.environ.get("AWS_PROFILE", constants.DEFAULT_PROFILE)
+    return ProjectConfig(
+        name=ask(name, "Project name", _default_name()),
+        region=ask(region, "AWS region", default_region),
+        thing_type=ask(thing_type, "Default Thing type", constants.DEFAULT_THING_TYPE),
+        environment=ask(environment, "Environment", constants.DEFAULT_ENVIRONMENT),
+        profile=ask(profile, "AWS profile", default_profile),
+    )
 
 
 def doctor_cmd(
@@ -100,13 +160,23 @@ def doctor_cmd(
     yes: bool = YesOption,
     out: OutputFormat = OutputOption,
 ) -> None:
-    """Check the local environment and AWS credentials/permissions."""
+    interactive = setup.is_interactive(yes=yes, out=out)
     checks = doctor.run_checks(profile=profile, region=region, skip_aws=skip_aws)
     output.render_doctor(checks, out)
 
-    if fix and doctor.permissions_denied(checks):
-        _fix_permissions(profile=profile, region=region, yes=yes, out=out)
-        return
+    perm = doctor.find(checks, "aws-permissions")
+    if perm is not None and doctor.permissions_need_fix(checks):
+        if fix and _fix_permissions(profile=profile, region=region, yes=yes, out=out):
+            return
+        if out == OutputFormat.table:
+            latest = setup.offer_permission_fix(
+                perm,
+                interactive=interactive,
+                recheck=lambda: doctor.check_aws(profile=profile, region=region),
+            )
+            checks = [latest if c.name == "aws-permissions" else c for c in checks]
+        if fix:
+            raise typer.Exit(ExitCode.ERROR)
 
     if doctor.has_failures(checks):
         raise typer.Exit(ExitCode.ERROR)
@@ -114,8 +184,7 @@ def doctor_cmd(
 
 def _fix_permissions(
     *, profile: str | None, region: str | None, yes: bool, out: OutputFormat
-) -> None:
-    """Confirm, then create and attach the ThingFlash IAM policy."""
+) -> bool:
     output.confirm_or_exit(
         f"Create and attach the '{permissions.POLICY_NAME}' policy to your IAM identity?",
         yes=yes,
@@ -124,12 +193,22 @@ def _fix_permissions(
         fix_result = doctor.fix_permissions(profile=profile, region=region)
     except ThingFlashError as exc:
         output.error(exc)
-        raise typer.Exit(ExitCode.ERROR) from exc
+        return False
     output.render_permission_fix(fix_result, out)
+    return True
 
 
-def permissions_cmd(out: OutputFormat = OutputOption) -> None:
-    """Print the least-privilege IAM policy ThingFlash requires."""
+def permissions_cmd(
+    template: bool = typer.Option(
+        False,
+        "--template",
+        help="Print the CloudFormation bootstrap template instead of the IAM policy.",
+    ),
+    out: OutputFormat = OutputOption,
+) -> None:
+    if template:
+        print(bootstrap.render_template(), end="")
+        return
     document = permissions.build_policy_document()
     output.render_permissions(document, permissions.POLICY_NAME, out)
 
@@ -138,7 +217,6 @@ def validate_cmd(
     manifest_path: Path = ManifestOption,
     out: OutputFormat = OutputOption,
 ) -> None:
-    """Validate the manifest schema and values."""
     manifest = _load_or_exit(manifest_path)
     output.render_validate(manifest, out)
 
@@ -147,7 +225,6 @@ def plan_cmd(
     manifest_path: Path = ManifestOption,
     out: OutputFormat = OutputOption,
 ) -> None:
-    """Preview the changes apply would make."""
     manifest = _load_or_exit(manifest_path)
     plan = executor.plan(manifest)
     output.render_plan(plan, out)
@@ -155,39 +232,55 @@ def plan_cmd(
 
 def apply_cmd(
     manifest_path: Path = ManifestOption,
+    allow_rule_overlap: bool = typer.Option(
+        False,
+        "--allow-rule-overlap",
+        help="Apply even if an existing IoT topic rule matches this project's topics.",
+    ),
     yes: bool = YesOption,
     out: OutputFormat = OutputOption,
 ) -> None:
-    """Apply the manifest (records desired resources to local state)."""
     manifest = _load_or_exit(manifest_path)
     plan = executor.plan(manifest)
+    target = executor.connect(manifest)
     if out == OutputFormat.table:
+        output.render_target(target, manifest.prefix)
         output.render_plan(plan, out)
     if plan.has_changes:
-        output.confirm_or_exit("Apply these changes?", yes=yes)
-    result = executor.apply(manifest)
+        output.confirm_or_exit(
+            f"Apply these changes to AWS account {target.account} ({target.region})?", yes=yes
+        )
+    result = executor.apply(manifest, target, allow_rule_overlap=allow_rule_overlap)
     output.render_apply(result, out)
 
 
-def status_cmd(out: OutputFormat = OutputOption) -> None:
-    """Show what is currently deployed."""
-    output.render_status(state.load_applied(), out)
+def status_cmd(
+    manifest_path: Path = ManifestOption,
+    out: OutputFormat = OutputOption,
+) -> None:
+    manifest = _load_or_exit(manifest_path)
+    output.render_status(manifest.prefix, state.load_applied(), registry.list_things(), out)
 
 
 def destroy_cmd(
     manifest_path: Path = ManifestOption,
-    force: bool = typer.Option(False, "--force", help="Also remove data resources (S3/DynamoDB)."),
     yes: bool = YesOption,
     out: OutputFormat = OutputOption,
 ) -> None:
-    """Tear down deployed resources."""
+    manifest = _load_or_exit(manifest_path)
     applied = state.load_applied()
+    things = registry.list_things()
+    if not applied and not things:
+        output.render_destroy(executor.DestroyResult(), out)
+        return
+    target = executor.connect(manifest)
     if out == OutputFormat.table:
-        output.render_destroy_preview(applied, out)
-    if applied:
-        output.confirm_or_exit("Destroy all deployed resources?", yes=yes)
-    removed = executor.destroy()
-    output.render_destroy(removed, out)
+        output.render_target(target, manifest.prefix)
+        output.render_destroy_preview(applied, things, out)
+    output.confirm_or_exit(
+        f"Delete these resources from AWS account {target.account} ({target.region})?", yes=yes
+    )
+    output.render_destroy(executor.destroy(manifest, target), out)
 
 
 def _load_or_exit(path: Path) -> Manifest:

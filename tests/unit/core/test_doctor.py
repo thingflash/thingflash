@@ -157,3 +157,90 @@ def test_fix_permissions_propagates_write_denied(
     monkeypatch.setattr(doctor.iam, "ensure_policy", deny)
     with pytest.raises(IamWriteNotAllowedError):
         doctor.fix_permissions(tmp_path)
+
+
+def _identity_with(arn: str) -> object:
+    def fake(_session: object) -> Identity:
+        return Identity(account="123456789012", arn=arn, user_id="X")
+
+    return fake
+
+
+def test_denied_permissions_carry_quick_create_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _init(tmp_path)
+    monkeypatch.setattr(doctor.sts, "get_caller_identity", _fake_identity)
+    monkeypatch.setattr(
+        doctor.iam, "simulate", lambda s, arn, actions, **k: {a: False for a in actions}
+    )
+    perm = doctor.find(doctor.run_checks(tmp_path), "aws-permissions")
+    assert perm is not None and perm.status == doctor.FAIL
+    assert perm.fixable
+    assert perm.url is not None
+    assert "us-east-1.console.aws.amazon.com/cloudformation" in perm.url
+    assert "param_PrincipalName=alice" in perm.url
+
+
+def test_new_user_without_simulate_is_fixable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _init(tmp_path)
+    monkeypatch.setattr(doctor.sts, "get_caller_identity", _fake_identity)
+
+    def raise_denied(*_a: object, **_k: object) -> dict[str, bool]:
+        raise SimulateNotAllowedError("denied")
+
+    monkeypatch.setattr(doctor.iam, "simulate", raise_denied)
+    checks = doctor.run_checks(tmp_path)
+    perm = doctor.find(checks, "aws-permissions")
+    assert perm is not None and perm.status == doctor.WARN
+    assert perm.url is not None
+    assert doctor.permissions_need_fix(checks)
+
+
+def test_root_identity_warns_without_link(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _init(tmp_path)
+    monkeypatch.setattr(
+        doctor.sts, "get_caller_identity", _identity_with("arn:aws:iam::123456789012:root")
+    )
+    perm = doctor.find(doctor.run_checks(tmp_path), "aws-permissions")
+    assert perm is not None and perm.status == doctor.WARN
+    assert "root" in perm.detail
+    assert not perm.fixable
+
+
+def test_sso_role_gets_hint_instead_of_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _init(tmp_path)
+    arn = "arn:aws:sts::123456789012:assumed-role/AWSReservedSSO_Dev_abc123/alice"
+    monkeypatch.setattr(doctor.sts, "get_caller_identity", _identity_with(arn))
+    monkeypatch.setattr(
+        doctor.iam, "simulate", lambda s, arn, actions, **k: {a: False for a in actions}
+    )
+    perm = doctor.find(doctor.run_checks(tmp_path), "aws-permissions")
+    assert perm is not None and perm.url is None
+    assert perm.hint is not None and "permission set" in perm.hint
+
+
+def test_run_checks_includes_tool_checks(tmp_path: Path) -> None:
+    names = {c.name for c in doctor.run_checks(tmp_path, skip_aws=True)}
+    assert {"python", "aws-cli", "git"} <= names
+
+
+def test_unverified_hosted_template_gives_upload_steps_not_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _init(tmp_path)
+    monkeypatch.setattr(doctor.sts, "get_caller_identity", _fake_identity)
+    monkeypatch.setattr(
+        doctor.iam, "simulate", lambda s, arn, actions, **k: {a: False for a in actions}
+    )
+    monkeypatch.setattr(doctor.bootstrap, "hosted_template_matches", lambda url=None: False)
+    perm = doctor.find(doctor.run_checks(tmp_path), "aws-permissions")
+    assert perm is not None and perm.fixable
+    assert perm.url is None
+    assert perm.hint is not None
+    assert "permissions --template" in perm.hint
+    assert "PrincipalName=alice" in perm.hint
