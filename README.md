@@ -1,4 +1,4 @@
-<p align="center"><img src="images/thingflash_banner.png" alt="ThingFlash" width="720"></p>
+<p align="center"><img src="images/banner1.png" alt="ThingFlash" width="820"></p>
 
 <h1 align="center">ThingFlash</h1>
 <p align="center"><strong>A simpler path from devices to AWS IoT Core.</strong></p>
