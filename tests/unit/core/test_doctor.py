@@ -205,10 +205,13 @@ def test_root_identity_warns_without_link(tmp_path: Path, monkeypatch: pytest.Mo
     monkeypatch.setattr(
         doctor.sts, "get_caller_identity", _identity_with("arn:aws:iam::123456789012:root")
     )
-    perm = doctor.find(doctor.run_checks(tmp_path), "aws-permissions")
-    assert perm is not None and perm.status == doctor.WARN
-    assert "root" in perm.detail
-    assert not perm.fixable
+    checks = doctor.run_checks(tmp_path)
+    perm = doctor.find(checks, "aws-permissions")
+    assert perm is not None and perm.status == doctor.OK
+    assert not perm.fixable and perm.url is None
+    auth_check = doctor.find(checks, "aws-auth")
+    assert auth_check is not None and auth_check.status == doctor.WARN
+    assert "root" in auth_check.detail
 
 
 def test_sso_role_gets_hint_instead_of_link(
@@ -278,3 +281,42 @@ def test_can_write_iam_is_false_when_unsure(monkeypatch: pytest.MonkeyPatch) -> 
     assert not doctor.can_write_iam(object(), identity)  # type: ignore[arg-type]
     root = Identity(account="123456789012", arn="arn:aws:iam::123456789012:root", user_id="X")
     assert not doctor.can_write_iam(object(), root)  # type: ignore[arg-type]
+
+
+class _Creds:
+    def __init__(self, method: str, key: str) -> None:
+        self.method = method
+        self._key = key
+
+    def get_frozen_credentials(self) -> object:
+        return type("Frozen", (), {"access_key": self._key})()
+
+
+class _Session:
+    def __init__(self, method: str, key: str) -> None:
+        self._creds = _Creds(method, key)
+
+    def get_credentials(self) -> _Creds:
+        return self._creds
+
+
+@pytest.mark.parametrize(
+    ("method", "key", "status", "text"),
+    [
+        ("login", "ASIAABCDEFGHIJKLMNOP", doctor.OK, "login session, refreshes automatically"),
+        ("login-via-aws-cli", "ASIAABCDEFGHIJKLMNOP", doctor.OK, "login session"),
+        ("sso", "ASIAABCDEFGHIJKLMNOP", doctor.OK, "SSO"),
+        ("iam-role", "ASIAABCDEFGHIJKLMNOP", doctor.OK, "instance role"),
+        ("env", "ASIAABCDEFGHIJKLMNOP", doctor.OK, "environment variables"),
+        ("shared-credentials-file", "AKIAABCDEFGHIJKLMNOP", doctor.WARN, "long-lived access keys"),
+        ("env", "AKIAABCDEFGHIJKLMNOP", doctor.WARN, "long-lived access keys"),
+    ],
+)
+def test_auth_check_shows_method_and_region(method: str, key: str, status: str, text: str) -> None:
+    identity = Identity(account="123456789012", arn=_ARN, user_id="X")
+    check = doctor.check_auth(_Session(method, key), identity, "ap-northeast-2")  # type: ignore[arg-type]
+    assert check.status == status
+    assert text in check.detail
+    assert "ap-northeast-2" in check.detail
+    if status == doctor.WARN:
+        assert check.hint is not None and "thingflash login" in check.hint

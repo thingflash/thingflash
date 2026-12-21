@@ -7,7 +7,7 @@ from pathlib import Path
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
-from thingflash.aws import bootstrap, iam, permissions, probe, sts
+from thingflash.aws import auth, bootstrap, iam, permissions, probe, sts
 from thingflash.aws.session import (
     AWSConfigError,
     AWSSessionExpiredError,
@@ -77,7 +77,36 @@ def check_aws(
         manifest, _ = _check_manifest(root or Path.cwd())
     target = _resolve_aws_target(manifest, profile, region)
     identity_check, session, identity = _check_aws_identity(target)
-    return [identity_check, _check_aws_permissions(session, identity, target.region)]
+    checks = [identity_check]
+    if session is not None and identity is not None:
+        checks.append(check_auth(session, identity, target.region or DEFAULT_REGION))
+    checks.append(_check_aws_permissions(session, identity, target.region))
+    return checks
+
+
+def check_auth(session: boto3.session.Session, identity: sts.Identity, region: str) -> Check:
+    """How the credentials are held (login session, SSO, keys, role…) and the region."""
+    info = auth.describe(session)
+    label = info.label if info is not None else "unknown"
+    detail = f"{label}, region {region}"
+    if identity.arn.endswith(":root"):
+        return Check(
+            "aws-auth",
+            WARN,
+            f"account root user ({detail})",
+            hint="Root can do anything and cannot be restricted. Create an IAM user with "
+            "administrator access and run `thingflash login` with it.",
+        )
+    if info is not None and info.long_lived:
+        return Check(
+            "aws-auth",
+            WARN,
+            f"long-lived access keys ({detail})",
+            hint="Consider `thingflash login`: short-lived credentials, no keys on disk.",
+        )
+    if info is not None and info.is_login_session:
+        detail = f"login session, refreshes automatically, region {region}"
+    return Check("aws-auth", OK, detail)
 
 
 def find(checks: list[Check], name: str) -> Check | None:
@@ -207,13 +236,8 @@ def check_permissions(
 ) -> Check:
     """Probe the ThingFlash permissions with read-only calls (no IAM simulation)."""
     if identity.arn.endswith(":root"):
-        return Check(
-            "aws-permissions",
-            WARN,
-            "using the account root user: every action is allowed",
-            hint="Root is risky for daily work. Create an IAM user with administrator "
-            "access and run `thingflash login` with it.",
-        )
+        # The root warning itself is the aws-auth check's job.
+        return Check("aws-permissions", OK, "account root user: every action is allowed")
     try:
         result = probe.run_probes(session)
     except AWSUnavailableError as exc:
