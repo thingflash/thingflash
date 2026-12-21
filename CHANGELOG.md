@@ -2,6 +2,51 @@
 
 All notable changes to this project are documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **Sign in without access keys.** `thingflash login` wraps `aws login` (AWS CLI
+  2.32.0+), so ThingFlash uses short-lived console credentials that refresh
+  automatically. On machines without a browser (SSH, or Linux without a display),
+  `--remote` is added automatically and you open the sign-in link on another device.
+  For SSO profiles, `thingflash login` runs `aws sso login`. If an IAM user lacks
+  `SignInLocalDevelopmentAccess`, ThingFlash explains how to fix it.
+- `thingflash init` finds credentials in this order: credentials that already work
+  (environment, profile, SSO, login session, or an EC2/ECS role), then `aws login`,
+  then access keys. Pasting an `AKIA…` or `ASIA…` key ID at the `[keys/skip]` prompt
+  selects keys.
+- ThingFlash offers to install or upgrade the AWS CLI. On Linux it installs the CLI
+  for your user only, without sudo (`~/.local/aws-cli`, `~/.local/bin`). On macOS it
+  suggests Homebrew or the official package. It shows the commands and asks first.
+- After you sign in, `init` grants permissions automatically if your identity can
+  change IAM. It asks once, naming the user or role. Otherwise it prints a
+  pre-filled CloudFormation quick-create link.
+- `thingflash doctor` has a new `aws-auth` check. It shows the sign-in method and
+  region, and warns about long-lived access keys and the root user.
+- A release workflow publishes the bootstrap template to
+  `s3://<bucket>/bootstrap/<version>/bootstrap.yaml`.
+- New guide: [docs/authentication.md](docs/authentication.md).
+
+### Changed
+
+- Requires `boto3[crt]` 1.41.0 or newer and `awscrt` 0.28.4 or newer, which
+  `aws login` sessions need to refresh. If that support is unavailable,
+  ThingFlash asks the AWS CLI for credentials (`aws configure export-credentials`).
+- ThingFlash now checks permissions with read-only calls instead of
+  `iam:SimulatePrincipalPolicy`. The ThingFlash policy no longer grants that
+  action.
+- The "Re-check permissions now? [Y/n]" prompt is gone. ThingFlash checks again
+  every 5 seconds, for up to 10 minutes; press Ctrl+C to stop and finish later with
+  `thingflash doctor`.
+- Bootstrap template v3:
+  - New `AllowConsoleSignIn` parameter. It defaults to true and attaches
+    `SignInLocalDevelopmentAccess` to IAM users.
+  - Quick-create stacks are named `thingflash-<principal>`.
+  - The hosted template has one copy per release.
+- An expired or invalid AWS session now prints one line:
+  "AWS session expired — run `thingflash login`." There is no stack trace.
+
 ## [0.2.0] - 2026-12-21
 
 ### Added
