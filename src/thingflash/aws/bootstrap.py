@@ -9,16 +9,20 @@ from urllib.parse import quote
 
 import yaml
 
+from thingflash import __version__
 from thingflash.aws import permissions
+from thingflash.aws.login import SIGNIN_POLICY
 from thingflash.aws.sts import Principal
 
-TEMPLATE_VERSION = "v2"
+# Bump when the template's shape changes; the hosted copy is per release (see TEMPLATE_KEY).
+TEMPLATE_VERSION = "v3"
 TEMPLATE_PATH = Path(__file__).parent / "template" / "thingflash-bootstrap.yaml"
 TEMPLATE_URL_ENV = "THINGFLASH_BOOTSTRAP_TEMPLATE_URL"
+# Public S3 bucket the release workflow uploads to (.github/workflows/release.yml).
 TEMPLATE_BUCKET = "thingflash-public"
-TEMPLATE_KEY = f"bootstrap/{TEMPLATE_VERSION}/thingflash-bootstrap.yaml"
+TEMPLATE_KEY = f"bootstrap/{__version__}/bootstrap.yaml"
 DEFAULT_TEMPLATE_URL = f"https://{TEMPLATE_BUCKET}.s3.amazonaws.com/{TEMPLATE_KEY}"
-STACK_PREFIX = "ThingFlashBootstrap"
+STACK_PREFIX = "thingflash"
 _FETCH_TIMEOUT_S = 3.0
 _FETCH_MAX_BYTES = 256 * 1024
 
@@ -35,7 +39,8 @@ def build_template() -> dict[str, object]:
         "AWSTemplateFormatVersion": "2010-09-09",
         "Description": (
             f"ThingFlash bootstrap ({TEMPLATE_VERSION}): attaches the IAM permissions "
-            "the thingflash CLI needs to one IAM user or role."
+            "the thingflash CLI needs to one IAM user or role, and lets IAM users "
+            "sign in with `aws login`."
         ),
         "Parameters": {
             "PrincipalType": {
@@ -49,10 +54,26 @@ def build_template() -> dict[str, object]:
                 "MinLength": 1,
                 "Description": "Name of the IAM user or role that runs the thingflash CLI.",
             },
+            "AllowConsoleSignIn": {
+                "Type": "String",
+                "AllowedValues": ["true", "false"],
+                "Default": "true",
+                "Description": (
+                    "IAM users only: also allow `aws login` / `thingflash login` by adding the "
+                    f"user to a group with the AWS managed policy {SIGNIN_POLICY}. "
+                    "Ignored for roles."
+                ),
+            },
         },
         "Conditions": {
             "IsUser": {"Fn::Equals": [{"Ref": "PrincipalType"}, "user"]},
             "IsRole": {"Fn::Equals": [{"Ref": "PrincipalType"}, "role"]},
+            "AttachSignIn": {
+                "Fn::And": [
+                    {"Condition": "IsUser"},
+                    {"Fn::Equals": [{"Ref": "AllowConsoleSignIn"}, "true"]},
+                ]
+            },
         },
         "Resources": {
             "ThingFlashDeployPolicy": {
@@ -63,7 +84,26 @@ def build_template() -> dict[str, object]:
                     "Roles": attach_if("IsRole"),
                     "PolicyDocument": permissions.build_policy_document(),
                 },
-            }
+            },
+            # CloudFormation cannot attach an AWS managed policy to an existing user
+            # directly, so the user joins a small group that carries it.
+            "ThingFlashSignInGroup": {
+                "Type": "AWS::IAM::Group",
+                "Condition": "AttachSignIn",
+                "Properties": {
+                    "ManagedPolicyArns": [
+                        {"Fn::Sub": f"arn:${{AWS::Partition}}:iam::aws:policy/{SIGNIN_POLICY}"}
+                    ]
+                },
+            },
+            "ThingFlashSignInMembership": {
+                "Type": "AWS::IAM::UserToGroupAddition",
+                "Condition": "AttachSignIn",
+                "Properties": {
+                    "GroupName": {"Ref": "ThingFlashSignInGroup"},
+                    "Users": [{"Ref": "PrincipalName"}],
+                },
+            },
         },
         "Outputs": {
             "PolicyArn": {
@@ -113,6 +153,8 @@ def stack_name(principal: Principal) -> str:
 
 
 def quick_create_url(region: str, principal: Principal, *, url: str | None = None) -> str:
+    if principal.is_root or principal.type not in {"user", "role"}:
+        raise ValueError(f"cannot bootstrap a {principal.type} principal")
     params = [
         ("templateURL", url or template_url()),
         ("stackName", stack_name(principal)),

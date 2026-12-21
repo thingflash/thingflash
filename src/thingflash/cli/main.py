@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import typer
+from botocore.exceptions import BotoCoreError
 
 from thingflash import __version__
+from thingflash.aws.session import SESSION_EXPIRED_MESSAGE, is_session_expired
 from thingflash.cli.commands import certificates, mqtt, project, shadow, things
 from thingflash.cli.common import ExitCode
 from thingflash.cli.output import econsole
@@ -49,14 +51,25 @@ def main(
 def entrypoint() -> None:
     try:
         app()
-    except ThingFlashError as e:
+    except Exception as e:  # noqa: BLE001 - every error becomes one readable line, never a trace
+        raise SystemExit(handle_error(e)) from e
+
+
+def handle_error(e: Exception) -> int:
+    if is_session_expired(e):
+        econsole.print(SESSION_EXPIRED_MESSAGE, style="red", markup=False, highlight=False)
+        return ExitCode.ERROR
+    if isinstance(e, ThingFlashError):
         econsole.print(f"[red]Error: [{e.code}] {e.message}[/red]")
         if e.hint:
             econsole.print(f"[yellow]Hint: {e.hint}[/yellow]")
-        code = (
-            ExitCode.VALIDATION_FAILED if isinstance(e, ManifestValidationError) else ExitCode.ERROR
-        )
-        raise SystemExit(code) from e
+        if isinstance(e, ManifestValidationError):
+            return ExitCode.VALIDATION_FAILED
+        return ExitCode.ERROR
+    if isinstance(e, BotoCoreError):
+        econsole.print(f"AWS error: {e}", style="red", markup=False, highlight=False)
+        return ExitCode.ERROR
+    raise e
 
 
 if __name__ == "__main__":

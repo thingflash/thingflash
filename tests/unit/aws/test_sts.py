@@ -56,5 +56,20 @@ def test_parse_principal_role() -> None:
     assert principal.name == "DeployRole"
 
 
-def test_parse_principal_unsupported_returns_none() -> None:
-    assert sts.parse_principal("arn:aws:iam::123456789012:root") is None
+def test_parse_principal_root() -> None:
+    principal = sts.parse_principal("arn:aws:iam::123456789012:root")
+    assert principal is not None
+    assert principal.type == "root"
+    assert principal.is_root
+
+
+@pytest.mark.parametrize(
+    "arn",
+    [
+        "arn:aws:sts::123456789012:federated-user/bob",
+        "not-an-arn",
+        "",
+    ],
+)
+def test_parse_principal_unsupported_returns_none(arn: str) -> None:
+    assert sts.parse_principal(arn) is None

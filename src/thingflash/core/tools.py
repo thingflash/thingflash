@@ -6,6 +6,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 
+from thingflash.core import awscli
 from thingflash.core.checks import Check
 from thingflash.core.constants import FAIL, OK, WARN
 
@@ -26,13 +27,15 @@ class Tool:
 AWS_CLI = Tool(
     name="aws-cli",
     executable="aws",
-    purpose="AWS CLI v2: `aws configure`, SSO login, CloudFormation",
+    purpose="AWS CLI v2: `aws login` sign-in",
     brew_formula="awscli",
     install={
         "darwin": 'curl "https://awscli.amazonaws.com/AWSCLIV2.pkg" -o AWSCLIV2.pkg'
         " && sudo installer -pkg AWSCLIV2.pkg -target /",
-        "linux": 'curl "https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m).zip"'
-        " -o awscliv2.zip && unzip -q awscliv2.zip && sudo ./aws/install",
+        # Per-user install: no sudo needed.
+        "linux": 'curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m).zip"'
+        " -o awscliv2.zip && unzip -q awscliv2.zip"
+        " && ./aws/install -i ~/.local/aws-cli -b ~/.local/bin --update",
         "win32": "msiexec.exe /i https://awscli.amazonaws.com/AWSCLIV2.msi",
     },
 )
@@ -67,6 +70,8 @@ def check_python() -> Check:
 
 
 def check_tool(tool: Tool) -> Check:
+    if tool is AWS_CLI:
+        return check_aws_cli()
     path = shutil.which(tool.executable)
     if path is None:
         return Check(
@@ -77,15 +82,47 @@ def check_tool(tool: Tool) -> Check:
             fixable=True,
         )
     version = _read_version(path, tool.version_args)
-    if tool is AWS_CLI and version and not version.startswith("aws-cli/2"):
+    return Check(tool.name, OK, version or path)
+
+
+def check_aws_cli() -> Check:
+    tool = AWS_CLI
+    cli = awscli.find()
+    if cli is None:
         return Check(
             tool.name,
             WARN,
-            f"{version} (v1 is end-of-life)",
+            f"not installed ({tool.purpose})",
+            hint=f"Install: {install_hint(tool)}",
+            fixable=True,
+        )
+    if cli.version is None:
+        return Check(tool.name, WARN, f"{cli.path} (could not read its version)")
+    if cli.version < (2, 0, 0):
+        return Check(
+            tool.name,
+            WARN,
+            f"aws-cli/{cli.version_str} (v1 is end-of-life)",
             hint=f"Upgrade to AWS CLI v2: {install_hint(tool)}",
             fixable=True,
         )
-    return Check(tool.name, OK, version or path)
+    need = ".".join(map(str, awscli.MIN_LOGIN_VERSION))
+    if not cli.supports_login:
+        return Check(
+            tool.name,
+            WARN,
+            f"aws-cli/{cli.version_str} is too old for `aws login` (needs {need}+)",
+            hint=f"Upgrade: {install_hint(tool)}",
+            fixable=True,
+        )
+    if not cli.on_path:
+        return Check(
+            tool.name,
+            OK,
+            f"aws-cli/{cli.version_str} at {cli.path}",
+            hint=f"Add {awscli.user_bin_dir()} to PATH to run `aws` yourself.",
+        )
+    return Check(tool.name, OK, f"aws-cli/{cli.version_str}")
 
 
 def install_hint(tool: Tool) -> str:

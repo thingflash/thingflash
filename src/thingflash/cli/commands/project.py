@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from pathlib import Path
 
 import typer
 
-from thingflash.aws import bootstrap, permissions
+from thingflash.aws import auth, bootstrap, permissions
 from thingflash.cli import output, setup
 from thingflash.cli.common import ExitCode, ManifestOption, OutputFormat, OutputOption, YesOption
 from thingflash.cli.output import console
@@ -20,6 +21,10 @@ def register(app: typer.Typer) -> None:
     app.command(
         "init", help="Set up tools, AWS credentials, permissions and a new project (wizard)."
     )(init)
+    app.command(
+        "login",
+        help="Sign in to AWS with your console credentials (`aws login`); no access keys.",
+    )(login_cmd)
     app.command("doctor", help="Check tools, AWS credentials and permissions; help fix problems.")(
         doctor_cmd
     )
@@ -57,7 +62,9 @@ def init(
         setup.step(1, total, "Check terminal tools")
         tool_checks = tools.check_tools()
         output.render_doctor(tool_checks, out)
-        setup.offer_tool_installs(tool_checks, interactive=interactive)
+        # When guided, the AWS CLI is handled in the sign-in step (only if needed).
+        offer = [c for c in tool_checks if not (guided and c.name == tools.AWS_CLI.name)]
+        setup.offer_tool_installs(offer, interactive=interactive)
         setup.step(2, total, "Create the project")
 
     # 2. Project files --------------------------------------------------------
@@ -80,37 +87,22 @@ def init(
     if not guided:
         return
 
-    # 3. AWS credentials ------------------------------------------------------
-    setup.step(3, total, f"Connect AWS (profile: {profile}, region: {region})")
-    if not setup.ensure_credentials(profile, region, interactive=True):
-        console.print("\nRun [cyan]thingflash init[/cyan] again once you have AWS credentials.")
+    # 3. Sign in --------------------------------------------------------------
+    setup.step(3, total, f"Sign in to AWS (profile: {profile}, region: {region})")
+    signed = setup.ensure_signed_in(profile, region)
+    if signed is None:
+        console.print(
+            "\nRun [cyan]thingflash login[/cyan] (or [cyan]thingflash init[/cyan] again) "
+            "when you are ready to sign in."
+        )
         return
+    if signed.profile and signed.profile != profile:
+        _use_profile(manifest_path, profile, signed.profile, ask=False)
 
     # 4. IAM permissions ------------------------------------------------------
-    setup.step(4, total, "Check AWS permissions")
-    aws_checks = doctor.check_aws(profile=profile, region=region)
-    output.render_doctor(aws_checks, out)
-    while _credentials_rejected(aws_checks) and typer.confirm(
-        "AWS rejected these credentials. Enter the access key again?", default=True
-    ):
-        if not setup.prompt_access_keys(profile, region):
-            break
-        aws_checks = doctor.check_aws(profile=profile, region=region)
-        output.render_doctor(aws_checks, out)
-    perm = doctor.find(aws_checks, "aws-permissions")
-    if perm is not None and doctor.permissions_need_fix(aws_checks):
-        latest = setup.offer_permission_fix(
-            perm,
-            interactive=True,
-            recheck=lambda: doctor.check_aws(profile=profile, region=region),
-        )
-        aws_checks = [latest if c.name == "aws-permissions" else c for c in aws_checks]
-    setup.summarize(aws_checks)
-
-
-def _credentials_rejected(checks: list[doctor.Check]) -> bool:
-    identity = doctor.find(checks, "aws-identity")
-    return identity is not None and "rejected the credentials" in identity.detail
+    setup.step(4, total, "AWS permissions")
+    if not setup.ensure_permissions(signed, region):
+        console.print(f"\n[yellow]Permissions are not ready yet.[/yellow] {setup.FINISH_LATER}")
 
 
 def _collect_project_config(
@@ -142,6 +134,88 @@ def _collect_project_config(
     )
 
 
+def login_cmd(
+    profile: str | None = typer.Option(
+        None, "--profile", help="AWS profile to sign in to. Default: the manifest's, or default."
+    ),
+    region: str | None = typer.Option(
+        None, "--region", help="AWS region. Default: the manifest's, or us-east-1."
+    ),
+    remote: bool | None = typer.Option(
+        None,
+        "--remote/--no-remote",
+        help="Sign in from another device (no local browser). Default: detected.",
+    ),
+    yes: bool = YesOption,
+) -> None:
+    profile, region = _aws_defaults(profile, region)
+    interactive = not yes and sys.stdin.isatty()
+    sso = auth.profile_kind(profile) == "sso"
+    cli = setup.ensure_aws_cli(interactive=interactive, require_login=not sso)
+    if cli is None or not (sso or cli.supports_login):
+        console.print("Install or upgrade the AWS CLI, then run [cyan]thingflash login[/cyan].")
+        raise typer.Exit(ExitCode.ERROR)
+    signed = setup.sign_in(profile, region, cli=cli, remote=remote)
+    if signed is None:
+        raise typer.Exit(ExitCode.ERROR)
+    if signed.profile and signed.profile != profile:
+        _use_profile(
+            Path.cwd() / constants.MANIFEST_FILENAME, profile, signed.profile, ask=interactive
+        )
+    console.print("Next: [cyan]thingflash doctor[/cyan]")
+
+
+def _use_profile(manifest_path: Path, old: str, new: str, *, ask: bool) -> None:
+    """After signing in to a different profile, point the project (if any) at it."""
+    name = constants.MANIFEST_FILENAME
+    manifest = None
+    if manifest_path.exists():
+        try:
+            manifest = load_manifest(manifest_path)
+        except ThingFlashError:
+            manifest = None
+    if manifest is None or manifest.aws.profile != old:
+        console.print(
+            f"  Use this sign-in with [cyan]--profile {new}[/cyan], or set "
+            f"[cyan]profile: {new}[/cyan] under [cyan]aws:[/cyan] in your {name}."
+        )
+        return
+    if ask and not typer.confirm(f"  Switch {name} to profile '{new}'?", default=True):
+        console.print(f"  [dim]{name} still uses profile '{old}' (its access keys).[/dim]")
+        return
+    if scaffold.set_manifest_profile(manifest_path, old, new):
+        console.print(f"  [green]✓[/green] {name} now uses profile [bold]{new}[/bold].")
+    else:
+        console.print(
+            f"  [yellow]Could not update {name}.[/yellow] Set [cyan]profile: {new}[/cyan] "
+            "under [cyan]aws:[/cyan] yourself."
+        )
+
+
+def _aws_defaults(profile: str | None, region: str | None) -> tuple[str, str]:
+    manifest: Manifest | None = None
+    path = Path.cwd() / constants.MANIFEST_FILENAME
+    if path.exists():
+        try:
+            manifest = load_manifest(path)
+        except ThingFlashError:
+            manifest = None
+    profile = (
+        profile
+        or (manifest.aws.profile if manifest else None)
+        or os.environ.get("AWS_PROFILE")
+        or constants.DEFAULT_PROFILE
+    )
+    region = (
+        region
+        or (manifest.aws.region if manifest else None)
+        or os.environ.get("AWS_REGION")
+        or os.environ.get("AWS_DEFAULT_REGION")
+        or constants.DEFAULT_REGION
+    )
+    return profile, region
+
+
 def doctor_cmd(
     profile: str | None = typer.Option(
         None, "--profile", help="AWS profile to check (overrides the manifest)."
@@ -169,11 +243,14 @@ def doctor_cmd(
         if fix and _fix_permissions(profile=profile, region=region, yes=yes, out=out):
             return
         if out == OutputFormat.table:
-            latest = setup.offer_permission_fix(
-                perm,
-                interactive=interactive,
-                recheck=lambda: doctor.check_aws(profile=profile, region=region),
-            )
+
+            def recheck() -> doctor.Check:
+                latest = doctor.find(doctor.check_aws(profile=profile, region=region), perm.name)
+                return latest or perm
+
+            latest = setup.offer_permission_fix(perm, interactive=interactive, recheck=recheck)
+            if latest.status == constants.OK:
+                console.print("[bold green]Permissions are ready.[/bold green]")
             checks = [latest if c.name == "aws-permissions" else c for c in checks]
         if fix:
             raise typer.Exit(ExitCode.ERROR)

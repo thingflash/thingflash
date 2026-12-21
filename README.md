@@ -14,7 +14,8 @@ ThingFlash is an open-source CLI for defining AWS IoT projects in `thingflash.ya
 
 ## Quick start
 
-You need Python 3.11+, pipx, and a checkout of this project. AWS checks also need the AWS CLI and a configured profile.
+You need Python 3.11+ and pipx. You don't need any AWS access keys: ThingFlash signs
+you in with `aws login`, and `init` offers to install the AWS CLI if it is missing.
 
 ```bash
 # From the project checkout
@@ -22,12 +23,21 @@ pipx install thingflash
 
 # In an empty project folder
 thingflash init
-thingflash doctor
-thingflash validate
 thingflash plan
 ```
 
-`init` creates `thingflash.yaml` and guides setup. Edit the file for your project, then validate it and review the plan. Run `thingflash --help` to see all commands.
+`init` creates `thingflash.yaml` and signs you in to AWS with your console
+credentials. On a server without a browser, you open the sign-in link on your phone
+or laptop. Then `init` sets up ThingFlash's permissions, either directly or through a
+pre-filled CloudFormation link for an administrator. Edit `thingflash.yaml` for your
+project, then review the plan. Run `thingflash --help` to see all commands.
+
+- `thingflash login` signs you in again, for example when your session has expired.
+- `thingflash doctor` checks your tools, sign-in and permissions.
+- Access keys still work as a fallback, for example in CI: paste them when `init`
+  asks.
+
+For details, see [Authentication](docs/authentication.md).
 
 ## Explore
 

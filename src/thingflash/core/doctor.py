@@ -5,10 +5,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import boto3
+from botocore.exceptions import BotoCoreError, ClientError
 
-from thingflash.aws import bootstrap, iam, permissions, sts
+from thingflash.aws import auth, bootstrap, iam, permissions, probe, sts
 from thingflash.aws.session import (
     AWSConfigError,
+    AWSSessionExpiredError,
     AWSUnavailableError,
     SimulateNotAllowedError,
     build_session,
@@ -75,7 +77,36 @@ def check_aws(
         manifest, _ = _check_manifest(root or Path.cwd())
     target = _resolve_aws_target(manifest, profile, region)
     identity_check, session, identity = _check_aws_identity(target)
-    return [identity_check, _check_aws_permissions(session, identity, target.region)]
+    checks = [identity_check]
+    if session is not None and identity is not None:
+        checks.append(check_auth(session, identity, target.region or DEFAULT_REGION))
+    checks.append(_check_aws_permissions(session, identity, target.region))
+    return checks
+
+
+def check_auth(session: boto3.session.Session, identity: sts.Identity, region: str) -> Check:
+    """How the credentials are held (login session, SSO, keys, role…) and the region."""
+    info = auth.describe(session)
+    label = info.label if info is not None else "unknown"
+    detail = f"{label}, region {region}"
+    if identity.arn.endswith(":root"):
+        return Check(
+            "aws-auth",
+            WARN,
+            f"account root user ({detail})",
+            hint="Root can do anything and cannot be restricted. Create an IAM user with "
+            "administrator access and run `thingflash login` with it.",
+        )
+    if info is not None and info.long_lived:
+        return Check(
+            "aws-auth",
+            WARN,
+            f"long-lived access keys ({detail})",
+            hint="Consider `thingflash login`: short-lived credentials, no keys on disk.",
+        )
+    if info is not None and info.is_login_session:
+        detail = f"login session, refreshes automatically, region {region}"
+    return Check("aws-auth", OK, detail)
 
 
 def find(checks: list[Check], name: str) -> Check | None:
@@ -106,8 +137,15 @@ def fix_permissions(
 
     session = build_session(profile=target.profile, region=target.region)
     identity = sts.get_caller_identity(session)
+    return attach_thingflash_policy(session, identity)
+
+
+def attach_thingflash_policy(
+    session: boto3.session.Session, identity: sts.Identity
+) -> PermissionFix:
+    """Create the ThingFlash policy (if missing) and attach it to the caller's user/role."""
     principal = sts.parse_principal(identity.arn)
-    if principal is None:
+    if principal is None or principal.is_root:
         raise AWSConfigError(
             f"Cannot attach a policy to this identity: {_short_arn(identity.arn)}.",
             hint="Attach the ThingFlash policy manually (see `thingflash permissions`).",
@@ -172,7 +210,7 @@ def _check_aws_identity(
     try:
         session = build_session(profile=target.profile, region=target.region)
         identity = sts.get_caller_identity(session)
-    except (AWSUnavailableError, AWSConfigError) as exc:
+    except (AWSUnavailableError, AWSConfigError, AWSSessionExpiredError) as exc:
         return Check("aws-identity", WARN, exc.message, hint=exc.hint), None, None
     detail = f"account {identity.account} ({_short_arn(identity.arn)}) in {target.region}"
     return Check("aws-identity", OK, detail), session, identity
@@ -190,58 +228,60 @@ def _check_aws_permissions(
             "skipped: no verified AWS identity",
             hint="Resolve the aws-identity warning first.",
         )
-    if identity.arn.endswith(":root"):
-        return Check(
-            "aws-permissions",
-            WARN,
-            "using the account root user: every action is allowed",
-            hint="Root access keys are risky. Create an IAM user for ThingFlash and "
-            "run `thingflash init` again with its keys.",
-        )
+    return check_permissions(session, identity, region)
 
-    fix_url, fix_hint = _fix_link(identity, region or DEFAULT_REGION)
+
+def check_permissions(
+    session: boto3.session.Session, identity: sts.Identity, region: str | None = None
+) -> Check:
+    """Probe the ThingFlash permissions with read-only calls (no IAM simulation)."""
+    if identity.arn.endswith(":root"):
+        # The root warning itself is the aws-auth check's job.
+        return Check("aws-permissions", OK, "account root user: every action is allowed")
     try:
-        results = iam.simulate(session, identity.arn, permissions.REQUIRED_ACTIONS)
-    except SimulateNotAllowedError:
-        return Check(
-            "aws-permissions",
-            WARN,
-            "cannot verify: this identity has no ThingFlash permissions yet "
-            "(iam:SimulatePrincipalPolicy denied)",
-            hint=fix_hint,
-            fixable=True,
-            url=fix_url,
-        )
+        result = probe.run_probes(session)
     except AWSUnavailableError as exc:
         return Check("aws-permissions", WARN, exc.message, hint=exc.hint)
 
-    if not results:
+    if result.ok:
         return Check(
-            "aws-permissions",
-            WARN,
-            "no simulation results returned",
-            hint="Verify the required permissions manually.",
+            "aws-permissions", OK, f"ThingFlash permissions verified ({result.total} checks)"
         )
+    fix_url, fix_hint = _fix_link(identity, region or DEFAULT_REGION)
+    if result.none_allowed:
+        detail = "this identity has no ThingFlash permissions yet"
+    else:
+        preview = ", ".join(result.denied[:_MAX_DENIED_SHOWN])
+        detail = f"{len(result.denied)} of {result.total} checks denied: {preview}"
+    return Check("aws-permissions", FAIL, detail, hint=fix_hint, fixable=True, url=fix_url)
 
-    denied = sorted(action for action, allowed in results.items() if not allowed)
-    if denied:
-        preview = ", ".join(denied[:_MAX_DENIED_SHOWN])
-        extra = len(denied) - _MAX_DENIED_SHOWN
-        suffix = f" (+{extra} more)" if extra > 0 else ""
-        return Check(
-            "aws-permissions",
-            FAIL,
-            f"{len(denied)} required action(s) denied: {preview}{suffix}",
-            hint=fix_hint,
-            fixable=True,
-            url=fix_url,
-        )
-    return Check("aws-permissions", OK, f"all {len(results)} required actions allowed")
+
+def can_write_iam(session: boto3.session.Session, identity: sts.Identity) -> bool:
+    """Best-effort: may this identity attach the ThingFlash policy to itself?
+
+    Asks IAM's policy simulator when the identity may use it (admins can); any doubt
+    means False, and the caller falls back to the CloudFormation link.
+    """
+    principal = sts.parse_principal(identity.arn)
+    if principal is None or principal.is_root:
+        return False
+    partition = identity.arn.split(":")[1]
+    if principal.type == "user":
+        source_arn = identity.arn
+        attach = "iam:AttachUserPolicy"
+    else:
+        source_arn = f"arn:{partition}:iam::{identity.account}:role/{principal.name}"
+        attach = "iam:AttachRolePolicy"
+    try:
+        results = iam.simulate(session, source_arn, ["iam:CreatePolicy", attach])
+    except (SimulateNotAllowedError, AWSUnavailableError, ClientError, BotoCoreError):
+        return False
+    return bool(results) and all(results.values())
 
 
 def _fix_link(identity: sts.Identity, region: str) -> tuple[str | None, str]:
     principal = sts.parse_principal(identity.arn)
-    if principal is None:
+    if principal is None or principal.is_root:
         return None, ("Attach the policy from `thingflash permissions` to this identity manually.")
     if principal.type == "role" and principal.name.startswith(_SSO_ROLE_PREFIX):
         return None, (

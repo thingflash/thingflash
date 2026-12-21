@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "thingflash"
-version = "0.2.0"
+version = "0.2.2"
 description = "Production-ready AWS IoT infrastructure from a declarative YAML manifest."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -24,7 +24,10 @@ classifiers = [
 dependencies = [
     "typer>=0.12",
     "pydantic>=2.6",
-    "boto3>=1.35.63",  # 1.35.63: AttachThingPrincipal thingPrincipalType=EXCLUSIVE_THING
+    # 1.41.0: "login with console credentials" provider (login_session profiles, `aws login`).
+    # [crt] pulls the awscrt build botocore pins; the provider needs it to refresh sessions.
+    "boto3[crt]>=1.41.0",
+    "awscrt>=0.28.4",  # botocore enables login-session refresh only with awscrt >= 0.28.4
     "pyyaml>=6.0",
     "rich>=13.7",
     "paho-mqtt>=2.1",

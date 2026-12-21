@@ -20,7 +20,6 @@ def test_permissions_json_is_a_valid_policy_document() -> None:
     assert document["Version"] == "2012-10-17"
     granted = {a for s in document["Statement"] for a in s["Action"]}
     assert set(permissions.REQUIRED_ACTIONS) <= granted
-    assert "iam:SimulatePrincipalPolicy" in granted
 
 
 def test_permissions_table_shows_attach_commands() -> None:
