@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import shlex
-import shutil
 from typing import Any
 
 import boto3
@@ -10,6 +9,7 @@ import botocore.session
 from botocore.config import Config
 from botocore.exceptions import ProfileNotFound
 
+from thingflash.core import awscli
 from thingflash.core.errors import ThingFlashError
 
 _CLIENT_CONFIG = Config(
@@ -96,7 +96,8 @@ def profile_config(core: botocore.session.Session) -> dict[str, Any]:
 
 
 def aws_cli_path() -> str | None:
-    return shutil.which("aws")
+    cli = awscli.find()
+    return cli.path if cli is not None and cli.supports_login else None
 
 
 def _use_cli_for_login_session(core: botocore.session.Session) -> None:

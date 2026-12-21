@@ -138,6 +138,7 @@ def test_without_crt_falls_back_to_aws_cli_credential_process(
     fake_aws = bin_dir / "aws"
     fake_aws.write_text(
         "#!/bin/sh\n"
+        'if [ "$1" = "--version" ]; then echo "aws-cli/2.33.0 Python/3.13"; exit 0; fi\n'
         f'echo "$@" >> "{calls}"\n'
         f'n=$(wc -l < "{calls}" | tr -d " ")\n'
         'if [ "$n" = "1" ]; then exp="' + soon + '"; else exp="' + later + '"; fi\n'
