@@ -1,0 +1,88 @@
+# Publishes the CloudFormation bootstrap template for each release to
+#   s3://<TEMPLATE_BUCKET>/bootstrap/<version>/bootstrap.yaml
+# so `thingflash init` / `doctor` can hand out a pre-filled quick-create link.
+# Bucket and key come from thingflash.aws.bootstrap (TEMPLATE_BUCKET, TEMPLATE_KEY).
+#
+# One-time setup (see docs/authentication.md, "Publishing the bootstrap template"):
+#   - the bucket (scripts/publish-bootstrap-template.sh creates it with public reads
+#     of bootstrap/* only),
+#   - an IAM role trusted by GitHub OIDC for this repository's v* tags, allowed
+#     s3:PutObject + s3:GetObject on bootstrap/* and cloudformation:ValidateTemplate,
+#   - its ARN in the repository variable BOOTSTRAP_PUBLISH_ROLE_ARN.
+name: Publish bootstrap template
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write # OIDC: short-lived AWS credentials, no stored keys
+
+concurrency:
+  group: bootstrap-template-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      AWS_REGION: us-east-1
+      FILE: src/thingflash/aws/template/thingflash-bootstrap.yaml
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install .
+
+      - name: Resolve bucket, key and version
+        id: target
+        run: |
+          python - >> "$GITHUB_OUTPUT" <<'PY'
+          from thingflash import __version__
+          from thingflash.aws import bootstrap
+          print(f"version={__version__}")
+          print(f"bucket={bootstrap.TEMPLATE_BUCKET}")
+          print(f"key={bootstrap.TEMPLATE_KEY}")
+          print(f"url={bootstrap.DEFAULT_TEMPLATE_URL}")
+          PY
+
+      - name: Tag must match the package version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          if [ "v${{ steps.target.outputs.version }}" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match package version ${{ steps.target.outputs.version }}"
+            exit 1
+          fi
+
+      - name: Packaged template must be current
+        run: diff <(python -m thingflash.aws.bootstrap) "$FILE"
+
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.BOOTSTRAP_PUBLISH_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Validate with CloudFormation
+        run: aws cloudformation validate-template --template-body "file://$FILE" >/dev/null
+
+      - name: Upload (published versions are immutable)
+        env:
+          BUCKET: ${{ steps.target.outputs.bucket }}
+          KEY: ${{ steps.target.outputs.key }}
+        run: |
+          if aws s3 cp "s3://$BUCKET/$KEY" published.yaml --only-show-errors 2>/dev/null; then
+            if diff -q published.yaml "$FILE" >/dev/null; then
+              echo "s3://$BUCKET/$KEY is already published and identical."
+              exit 0
+            fi
+            echo "::error::s3://$BUCKET/$KEY exists with different content; bump the version."
+            exit 1
+          fi
+          aws s3 cp "$FILE" "s3://$BUCKET/$KEY" \
+            --content-type text/yaml --cache-control "max-age=300" --only-show-errors
+
+      - name: Public URL serves exactly this file
+        run: curl -fsS "${{ steps.target.outputs.url }}" | diff - "$FILE"

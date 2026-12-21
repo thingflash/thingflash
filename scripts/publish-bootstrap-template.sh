@@ -1,3 +1,6 @@
+# One-time setup (run with admin credentials): creates the public template bucket
+# and publishes the current version's template. Releases then publish automatically
+# via .github/workflows/bootstrap-template.yml.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
