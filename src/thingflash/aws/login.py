@@ -19,6 +19,7 @@ _MISSING_PERMISSION = re.compile(
     r"CreateOAuth2Token)|insufficient permissions",
     re.IGNORECASE,
 )
+_PROFILE_HAS_KEYS = re.compile(r"already configured with Access Key credentials", re.IGNORECASE)
 _STDERR_KEEP = 64 * 1024
 
 
@@ -48,6 +49,7 @@ class LoginResult:
     exit_code: int
     missing_permission: bool = False
     interrupted: bool = False
+    profile_has_keys: bool = False
 
     @property
     def ok(self) -> bool:
@@ -80,6 +82,7 @@ def run(command: list[str], *, popen: Popen = subprocess.Popen) -> LoginResult:
         exit_code=int(code),
         missing_permission=code != 0 and bool(_MISSING_PERMISSION.search(text)),
         interrupted=interrupted,
+        profile_has_keys=code != 0 and bool(_PROFILE_HAS_KEYS.search(text)),
     )
 
 

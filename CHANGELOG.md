@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- `thingflash login` no longer fails when the profile already holds access keys
+  (for example `default` on a server set up with keys). `aws login` refuses such a
+  profile, so ThingFlash now signs in to a separate profile (`thingflash`, or
+  `<profile>-login`), leaves the keys untouched, and points `thingflash.yaml` at
+  the new profile.
+- A failed `aws login` is no longer always blamed on a missing
+  `SignInLocalDevelopmentAccess` policy; that hint now appears only when AWS
+  reports it.
+
 ## [0.2.1] - 2026-12-22
 
 ### Added

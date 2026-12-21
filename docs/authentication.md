@@ -46,6 +46,11 @@ thingflash login [--profile NAME] [--region REGION] [--remote | --no-remote]
 - The profile and region default to the ones in `thingflash.yaml`, then to
   `AWS_PROFILE` and `AWS_REGION`, then to `default` and `us-east-1`.
 - For a profile set up for IAM Identity Center (SSO), it runs `aws sso login` instead.
+- `aws login` will not sign in to a profile that already holds access keys. In that
+  case ThingFlash signs in to a separate profile and leaves the keys untouched:
+  `thingflash` next to `default`, or `<profile>-login` next to any other profile.
+  If `thingflash.yaml` in the current folder uses the old profile, ThingFlash
+  switches it to the new one (it asks first, unless you pass `--yes`).
 
 ### Requirements
 
@@ -131,6 +136,7 @@ warns about long-lived access keys and the root user.
 | `AWS session expired — run thingflash login.` | Run `thingflash login`. |
 | The sign-in is refused, or the browser shows an access error | Your IAM user needs `SignInLocalDevelopmentAccess` (see above). |
 | The profile still uses access keys after you signed in | Keys in `~/.aws/credentials` take priority over the login session for the same profile. Remove them, or use another `--profile`. |
+| `Profile 'default' is already configured with Access Key credentials` | Fixed in 0.2.2: ThingFlash signs in to a separate `thingflash` profile. On 0.2.1, run `thingflash login --profile thingflash` and set `profile: thingflash` in `thingflash.yaml`. |
 | `aws: command not found` after the install | Add `~/.local/bin` to `PATH` (see above). ThingFlash finds the CLI anyway. |
 
 ## Publishing the bootstrap template (maintainers)

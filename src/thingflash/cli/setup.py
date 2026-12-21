@@ -171,6 +171,9 @@ def _offer_macos_install(*, interactive: bool) -> awscli.AwsCli | None:
 class SignedIn:
     session: boto3.session.Session
     identity: sts.Identity
+    # The profile these credentials came from. `aws login` may use a different one
+    # than asked for (see login_profile), and the manifest has to follow it.
+    profile: str | None = None
 
 
 def ensure_signed_in(
@@ -194,6 +197,13 @@ def ensure_signed_in(
 
     console.print(f"  No working AWS credentials for profile [bold]{profile}[/bold] yet.")
     sso = auth.profile_kind(profile) == "sso"
+    target = profile if sso else login_profile(profile)
+    if target != profile:
+        # A previous `thingflash login` may already have signed in to the login profile.
+        found = existing_credentials(target, region)
+        if found is not None:
+            report_identity(found, target, region)
+            return found
     cli = ensure_aws_cli(interactive=interactive, require_login=not sso)
     if cli is not None and (sso or cli.supports_login):
         signed = sign_in(profile, region, cli=cli, remote=remote)
@@ -220,14 +230,42 @@ def existing_credentials(profile: str, region: str) -> SignedIn | None:
         if exc.code in {sts.NO_CREDENTIALS, sts.REJECTED}:
             return None
         raise
-    return SignedIn(session, identity)
+    return SignedIn(session, identity, profile)
+
+
+def login_profile(profile: str) -> str:
+    """The profile `aws login` should write to.
+
+    `aws login` refuses a profile that already holds access keys, so sign in to a
+    separate profile next to it and leave the keys alone: `thingflash` for
+    `default`, `<profile>-login` otherwise.
+    """
+    if auth.profile_kind(profile) != "keys":
+        return profile
+    base = "thingflash" if profile == "default" else f"{profile}-login"
+    name, n = base, 2
+    while auth.profile_kind(name) == "keys":
+        name, n = f"{base}-{n}", n + 1
+    return name
 
 
 def sign_in(
     profile: str, region: str, *, cli: awscli.AwsCli, remote: bool | None = None
 ) -> SignedIn | None:
-    """Run `aws login` (or `aws sso login` for SSO profiles), then verify with STS."""
+    """Run `aws login` (or `aws sso login` for SSO profiles), then verify with STS.
+
+    The returned SignedIn.profile may differ from `profile` (see login_profile).
+    """
     sso = auth.profile_kind(profile) == "sso"
+    if not sso:
+        target = login_profile(profile)
+        if target != profile:
+            console.print(
+                f"  Profile [bold]{profile}[/bold] already has access keys, and `aws login` "
+                f"will not replace them. Signing in to profile [bold]{target}[/bold] instead "
+                "(your keys stay untouched)."
+            )
+            profile = target
     remote = login.needs_remote() if remote is None else remote
     if remote:
         console.print(
@@ -240,7 +278,7 @@ def sign_in(
         console.print("\n  [yellow]Sign-in cancelled.[/yellow]")
         return None
     if not result.ok:
-        explain_login_failure(result)
+        explain_login_failure(result, profile)
         return None
     try:
         return verify_identity(profile, region)
@@ -249,18 +287,24 @@ def sign_in(
         return None
 
 
-def explain_login_failure(result: login.LoginResult) -> None:
-    if result.missing_permission:
+def explain_login_failure(result: login.LoginResult, profile: str) -> None:
+    if result.profile_has_keys:
         console.print(
-            f"  [red]AWS refused the sign-in: this IAM user lacks the AWS managed policy "
-            f"[bold]{login.SIGNIN_POLICY}[/bold].[/red]"
+            f"  [red]Profile '{profile}' already has access keys, so `aws login` refused it.[/red]"
+            f" Run [cyan]thingflash login --profile {profile}-login[/cyan] to sign in to a "
+            "separate profile."
         )
-    else:
-        console.print(f"  [red]`aws login` did not finish (exit code {result.exit_code}).[/red]")
+        return
+    if not result.missing_permission:
         console.print(
-            f"  If you signed in as an IAM user, it needs the AWS managed policy "
-            f"[bold]{login.SIGNIN_POLICY}[/bold]."
+            f"  [red]`aws login` did not finish (exit code {result.exit_code}); "
+            "see its message above.[/red]"
         )
+        return
+    console.print(
+        f"  [red]AWS refused the sign-in: this IAM user lacks the AWS managed policy "
+        f"[bold]{login.SIGNIN_POLICY}[/bold].[/red]"
+    )
     console.print(
         "  An administrator can attach it in the IAM console (Users → your user → "
         "Add permissions), or with:\n"
@@ -272,7 +316,7 @@ def explain_login_failure(result: login.LoginResult) -> None:
 
 def verify_identity(profile: str, region: str) -> SignedIn:
     session = build_session(profile=profile, region=region)
-    signed = SignedIn(session, sts.get_caller_identity(session))
+    signed = SignedIn(session, sts.get_caller_identity(session), profile)
     report_identity(signed, profile, region)
     return signed
 

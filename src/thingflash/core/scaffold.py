@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -99,6 +100,46 @@ def init_project(
     _ensure_state_dir(config, state_dir, result=result)
     _ensure_gitignore(root, result=result)
     return result
+
+
+_PROFILE_LINE = re.compile(r"^(\s+profile:[ \t]*)(['\"]?)([^'\"\s#]+)\2([ \t]*(#.*)?)$")
+
+
+def set_manifest_profile(manifest_path: Path, old: str, new: str) -> bool:
+    """Point `aws.profile` in the manifest from `old` to `new`, changing only that line.
+
+    Returns False (and leaves the file alone) unless exactly one `profile: <old>`
+    line is found under the top-level `aws:` block and the result still loads.
+    """
+    from thingflash.core.manifest import load_manifest
+
+    text = manifest_path.read_text()
+    lines = text.splitlines(keepends=True)
+    in_aws, hits = False, []
+    for i, line in enumerate(lines):
+        if line.strip() and not line[0].isspace():
+            in_aws = line.rstrip() == "aws:"
+            continue
+        match = _PROFILE_LINE.match(line.rstrip("\r\n"))
+        if in_aws and match and match.group(3) == old:
+            hits.append((i, match))
+    if len(hits) != 1:
+        return False
+    i, match = hits[0]
+    ending = _line_ending(lines[i])
+    lines[i] = f"{match.group(1)}{match.group(2)}{new}{match.group(2)}{match.group(4)}{ending}"
+    manifest_path.write_text("".join(lines))
+    try:
+        ok = load_manifest(manifest_path).aws.profile == new
+    except Exception:  # noqa: BLE001 - any failure means: put the original back
+        ok = False
+    if not ok:
+        manifest_path.write_text(text)
+    return ok
+
+
+def _line_ending(line: str) -> str:
+    return line[len(line.rstrip("\r\n")) :]
 
 
 def _write_manifest(

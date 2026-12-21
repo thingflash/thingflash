@@ -96,6 +96,8 @@ def init(
             "when you are ready to sign in."
         )
         return
+    if signed.profile and signed.profile != profile:
+        _use_profile(manifest_path, profile, signed.profile, ask=False)
 
     # 4. IAM permissions ------------------------------------------------------
     setup.step(4, total, "AWS permissions")
@@ -153,9 +155,41 @@ def login_cmd(
     if cli is None or not (sso or cli.supports_login):
         console.print("Install or upgrade the AWS CLI, then run [cyan]thingflash login[/cyan].")
         raise typer.Exit(ExitCode.ERROR)
-    if setup.sign_in(profile, region, cli=cli, remote=remote) is None:
+    signed = setup.sign_in(profile, region, cli=cli, remote=remote)
+    if signed is None:
         raise typer.Exit(ExitCode.ERROR)
+    if signed.profile and signed.profile != profile:
+        _use_profile(
+            Path.cwd() / constants.MANIFEST_FILENAME, profile, signed.profile, ask=interactive
+        )
     console.print("Next: [cyan]thingflash doctor[/cyan]")
+
+
+def _use_profile(manifest_path: Path, old: str, new: str, *, ask: bool) -> None:
+    """After signing in to a different profile, point the project (if any) at it."""
+    name = constants.MANIFEST_FILENAME
+    manifest = None
+    if manifest_path.exists():
+        try:
+            manifest = load_manifest(manifest_path)
+        except ThingFlashError:
+            manifest = None
+    if manifest is None or manifest.aws.profile != old:
+        console.print(
+            f"  Use this sign-in with [cyan]--profile {new}[/cyan], or set "
+            f"[cyan]profile: {new}[/cyan] under [cyan]aws:[/cyan] in your {name}."
+        )
+        return
+    if ask and not typer.confirm(f"  Switch {name} to profile '{new}'?", default=True):
+        console.print(f"  [dim]{name} still uses profile '{old}' (its access keys).[/dim]")
+        return
+    if scaffold.set_manifest_profile(manifest_path, old, new):
+        console.print(f"  [green]✓[/green] {name} now uses profile [bold]{new}[/bold].")
+    else:
+        console.print(
+            f"  [yellow]Could not update {name}.[/yellow] Set [cyan]profile: {new}[/cyan] "
+            "under [cyan]aws:[/cyan] yourself."
+        )
 
 
 def _aws_defaults(profile: str | None, region: str | None) -> tuple[str, str]:
