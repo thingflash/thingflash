@@ -46,17 +46,19 @@ def save_profile(
     access_key_id: str,
     secret_access_key: str,
     region: str,
+    session_token: str | None = None,
 ) -> SavedProfile:
     access_key_id = access_key_id.strip()
     secret_access_key = secret_access_key.strip()
     _validate(profile, access_key_id, secret_access_key)
 
     creds_path = credentials_file()
-    _update_ini(
-        creds_path,
-        profile,
-        {"aws_access_key_id": access_key_id, "aws_secret_access_key": secret_access_key},
-    )
+    values = {"aws_access_key_id": access_key_id, "aws_secret_access_key": secret_access_key}
+    token = (session_token or "").strip()
+    if token:
+        values["aws_session_token"] = token
+    # A token left over from older temporary keys would break these new keys.
+    _update_ini(creds_path, profile, values, remove=() if token else ("aws_session_token",))
     cfg_path = config_file()
     # In ~/.aws/config every profile except "default" lives under "[profile <name>]".
     section = profile if profile == "default" else f"profile {profile}"
@@ -81,7 +83,9 @@ def _validate(profile: str, access_key_id: str, secret_access_key: str) -> None:
         )
 
 
-def _update_ini(path: Path, section: str, values: dict[str, str]) -> None:
+def _update_ini(
+    path: Path, section: str, values: dict[str, str], *, remove: tuple[str, ...] = ()
+) -> None:
     parser = configparser.RawConfigParser()
     if path.exists():
         parser.read(path)
@@ -89,6 +93,8 @@ def _update_ini(path: Path, section: str, values: dict[str, str]) -> None:
         parser.add_section(section)
     for key, value in values.items():
         parser.set(section, key, value)
+    for key in remove:
+        parser.remove_option(section, key)
 
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

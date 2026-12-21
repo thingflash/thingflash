@@ -62,7 +62,9 @@ def init(
         setup.step(1, total, "Check terminal tools")
         tool_checks = tools.check_tools()
         output.render_doctor(tool_checks, out)
-        setup.offer_tool_installs(tool_checks, interactive=interactive)
+        # When guided, the AWS CLI is handled in the sign-in step (only if needed).
+        offer = [c for c in tool_checks if not (guided and c.name == tools.AWS_CLI.name)]
+        setup.offer_tool_installs(offer, interactive=interactive)
         setup.step(2, total, "Create the project")
 
     # 2. Project files --------------------------------------------------------
@@ -85,37 +87,20 @@ def init(
     if not guided:
         return
 
-    # 3. AWS credentials ------------------------------------------------------
-    setup.step(3, total, f"Connect AWS (profile: {profile}, region: {region})")
-    if not setup.ensure_credentials(profile, region, interactive=True):
-        console.print("\nRun [cyan]thingflash init[/cyan] again once you have AWS credentials.")
+    # 3. Sign in --------------------------------------------------------------
+    setup.step(3, total, f"Sign in to AWS (profile: {profile}, region: {region})")
+    signed = setup.ensure_signed_in(profile, region)
+    if signed is None:
+        console.print(
+            "\nRun [cyan]thingflash login[/cyan] (or [cyan]thingflash init[/cyan] again) "
+            "when you are ready to sign in."
+        )
         return
 
     # 4. IAM permissions ------------------------------------------------------
-    setup.step(4, total, "Check AWS permissions")
-    aws_checks = doctor.check_aws(profile=profile, region=region)
-    output.render_doctor(aws_checks, out)
-    while _credentials_rejected(aws_checks) and typer.confirm(
-        "AWS rejected these credentials. Enter the access key again?", default=True
-    ):
-        if not setup.prompt_access_keys(profile, region):
-            break
-        aws_checks = doctor.check_aws(profile=profile, region=region)
-        output.render_doctor(aws_checks, out)
-    perm = doctor.find(aws_checks, "aws-permissions")
-    if perm is not None and doctor.permissions_need_fix(aws_checks):
-        latest = setup.offer_permission_fix(
-            perm,
-            interactive=True,
-            recheck=lambda: doctor.check_aws(profile=profile, region=region),
-        )
-        aws_checks = [latest if c.name == "aws-permissions" else c for c in aws_checks]
-    setup.summarize(aws_checks)
-
-
-def _credentials_rejected(checks: list[doctor.Check]) -> bool:
-    identity = doctor.find(checks, "aws-identity")
-    return identity is not None and "rejected the credentials" in identity.detail
+    setup.step(4, total, "AWS permissions")
+    if not setup.ensure_permissions(signed, region):
+        console.print(f"\n[yellow]Permissions are not ready yet.[/yellow] {setup.FINISH_LATER}")
 
 
 def _collect_project_config(
@@ -224,11 +209,14 @@ def doctor_cmd(
         if fix and _fix_permissions(profile=profile, region=region, yes=yes, out=out):
             return
         if out == OutputFormat.table:
-            latest = setup.offer_permission_fix(
-                perm,
-                interactive=interactive,
-                recheck=lambda: doctor.check_aws(profile=profile, region=region),
-            )
+
+            def recheck() -> doctor.Check:
+                latest = doctor.find(doctor.check_aws(profile=profile, region=region), perm.name)
+                return latest or perm
+
+            latest = setup.offer_permission_fix(perm, interactive=interactive, recheck=recheck)
+            if latest.status == constants.OK:
+                console.print("[bold green]Permissions are ready.[/bold green]")
             checks = [latest if c.name == "aws-permissions" else c for c in checks]
         if fix:
             raise typer.Exit(ExitCode.ERROR)

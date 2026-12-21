@@ -108,6 +108,13 @@ def fix_permissions(
 
     session = build_session(profile=target.profile, region=target.region)
     identity = sts.get_caller_identity(session)
+    return attach_thingflash_policy(session, identity)
+
+
+def attach_thingflash_policy(
+    session: boto3.session.Session, identity: sts.Identity
+) -> PermissionFix:
+    """Create the ThingFlash policy (if missing) and attach it to the caller's user/role."""
     principal = sts.parse_principal(identity.arn)
     if principal is None or principal.is_root:
         raise AWSConfigError(
