@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from pathlib import Path
 
 import typer
 
-from thingflash.aws import bootstrap, permissions
+from thingflash.aws import auth, bootstrap, permissions
 from thingflash.cli import output, setup
 from thingflash.cli.common import ExitCode, ManifestOption, OutputFormat, OutputOption, YesOption
 from thingflash.cli.output import console
@@ -20,6 +21,10 @@ def register(app: typer.Typer) -> None:
     app.command(
         "init", help="Set up tools, AWS credentials, permissions and a new project (wizard)."
     )(init)
+    app.command(
+        "login",
+        help="Sign in to AWS with your console credentials (`aws login`); no access keys.",
+    )(login_cmd)
     app.command("doctor", help="Check tools, AWS credentials and permissions; help fix problems.")(
         doctor_cmd
     )
@@ -140,6 +145,56 @@ def _collect_project_config(
         environment=ask(environment, "Environment", constants.DEFAULT_ENVIRONMENT),
         profile=ask(profile, "AWS profile", default_profile),
     )
+
+
+def login_cmd(
+    profile: str | None = typer.Option(
+        None, "--profile", help="AWS profile to sign in to. Default: the manifest's, or default."
+    ),
+    region: str | None = typer.Option(
+        None, "--region", help="AWS region. Default: the manifest's, or us-east-1."
+    ),
+    remote: bool | None = typer.Option(
+        None,
+        "--remote/--no-remote",
+        help="Sign in from another device (no local browser). Default: detected.",
+    ),
+    yes: bool = YesOption,
+) -> None:
+    profile, region = _aws_defaults(profile, region)
+    interactive = not yes and sys.stdin.isatty()
+    sso = auth.profile_kind(profile) == "sso"
+    cli = setup.ensure_aws_cli(interactive=interactive, require_login=not sso)
+    if cli is None or not (sso or cli.supports_login):
+        console.print("Install or upgrade the AWS CLI, then run [cyan]thingflash login[/cyan].")
+        raise typer.Exit(ExitCode.ERROR)
+    if setup.sign_in(profile, region, cli=cli, remote=remote) is None:
+        raise typer.Exit(ExitCode.ERROR)
+    console.print("Next: [cyan]thingflash doctor[/cyan]")
+
+
+def _aws_defaults(profile: str | None, region: str | None) -> tuple[str, str]:
+    manifest: Manifest | None = None
+    path = Path.cwd() / constants.MANIFEST_FILENAME
+    if path.exists():
+        try:
+            manifest = load_manifest(path)
+        except ThingFlashError:
+            manifest = None
+    profile = (
+        profile
+        or (manifest.aws.profile if manifest else None)
+        or os.environ.get("AWS_PROFILE")
+        or constants.DEFAULT_PROFILE
+    )
+    region = (
+        region
+        or (manifest.aws.region if manifest else None)
+        or os.environ.get("AWS_REGION")
+        or os.environ.get("AWS_DEFAULT_REGION")
+        or constants.DEFAULT_REGION
+    )
+    return profile, region
 
 
 def doctor_cmd(

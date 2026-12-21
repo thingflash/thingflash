@@ -163,7 +163,10 @@ def download(url: str, dest: Path) -> None:
 
 
 def _run(args: list[str]) -> int:
-    return subprocess.run(args, check=False).returncode
+    proc = subprocess.run(args, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        sys.stderr.write((proc.stderr or proc.stdout)[-2000:])
+    return proc.returncode
 
 
 def install_linux(
