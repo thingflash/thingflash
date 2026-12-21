@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-22
+
 ### Fixed
 
 - `thingflash login` no longer fails when the profile already holds access keys
