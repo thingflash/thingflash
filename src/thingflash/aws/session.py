@@ -5,9 +5,10 @@ from typing import Any
 
 import boto3
 import botocore.credentials
+import botocore.exceptions
 import botocore.session
 from botocore.config import Config
-from botocore.exceptions import ProfileNotFound
+from botocore.exceptions import ClientError, ProfileNotFound
 
 from thingflash.core import awscli
 from thingflash.core.errors import ThingFlashError
@@ -29,6 +30,57 @@ class AWSConfigError(ThingFlashError):
 
 class AWSUnavailableError(ThingFlashError):
     code = "AWS_UNAVAILABLE"
+
+
+SESSION_EXPIRED_MESSAGE = "AWS session expired — run `thingflash login`."
+
+# Error codes AWS returns for expired or invalid temporary credentials.
+EXPIRED_TOKEN_CODES = frozenset(
+    {
+        "ExpiredToken",
+        "ExpiredTokenException",
+        "InvalidClientTokenId",
+        "UnrecognizedClientException",
+        "InvalidToken",
+    }
+)
+_EXPIRED_SDK_ERRORS: tuple[type[BaseException], ...] = tuple(
+    cls
+    for cls in (
+        getattr(botocore.exceptions, name, None)
+        for name in (
+            "LoginRefreshRequired",
+            "LoginTokenLoadError",
+            "TokenRetrievalError",
+            "SSOTokenLoadError",
+            "UnauthorizedSSOTokenError",
+            "CredentialRetrievalError",
+        )
+    )
+    if isinstance(cls, type)
+)
+
+
+class AWSSessionExpiredError(ThingFlashError):
+    code = "AWS_SESSION_EXPIRED"
+
+    def __init__(self) -> None:
+        super().__init__(SESSION_EXPIRED_MESSAGE)
+
+
+def is_session_expired(exc: BaseException | None) -> bool:
+    """True if `exc` (or anything it was raised from) is an expired/invalid-session error."""
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, (AWSSessionExpiredError, *_EXPIRED_SDK_ERRORS)):
+            return True
+        if isinstance(exc, ClientError):
+            code = exc.response.get("Error", {}).get("Code", "")
+            if code in EXPIRED_TOKEN_CODES:
+                return True
+        exc = exc.__cause__ or exc.__context__
+    return False
 
 
 class SimulateNotAllowedError(ThingFlashError):

@@ -4,16 +4,24 @@ from dataclasses import dataclass
 
 import boto3
 from botocore.exceptions import (
+    BotoCoreError,
     ClientError,
     EndpointConnectionError,
     NoCredentialsError,
 )
 
-from thingflash.aws.session import AWSUnavailableError, make_client
+from thingflash.aws.session import (
+    AWSSessionExpiredError,
+    AWSUnavailableError,
+    is_session_expired,
+    make_client,
+)
+
+NO_CREDENTIALS = "AWS_NO_CREDENTIALS"
+REJECTED = "AWS_CREDENTIALS_REJECTED"
 
 _AUTH_ERROR_CODES = {
     "InvalidClientTokenId",
-    "ExpiredToken",
     "AccessDenied",
     "SignatureDoesNotMatch",
     "AuthFailure",
@@ -73,7 +81,8 @@ def get_caller_identity(session: boto3.session.Session) -> Identity:
     except NoCredentialsError as exc:
         raise AWSUnavailableError(
             "No AWS credentials found.",
-            hint="Run `aws configure` or set AWS_PROFILE / AWS_ACCESS_KEY_ID.",
+            code=NO_CREDENTIALS,
+            hint="Run `thingflash login` (or set AWS_PROFILE / AWS_ACCESS_KEY_ID).",
         ) from exc
     except EndpointConnectionError as exc:
         raise AWSUnavailableError(
@@ -82,12 +91,19 @@ def get_caller_identity(session: boto3.session.Session) -> Identity:
         ) from exc
     except ClientError as exc:
         code = exc.response.get("Error", {}).get("Code", "")
+        if code in {"ExpiredToken", "ExpiredTokenException"}:
+            raise AWSSessionExpiredError() from exc
         if code in _AUTH_ERROR_CODES:
             raise AWSUnavailableError(
                 f"AWS rejected the credentials ({code}).",
-                hint="Refresh or reconfigure your credentials.",
+                code=REJECTED,
+                hint="Run `thingflash login` to sign in again.",
             ) from exc
         raise
+    except BotoCoreError as exc:
+        if is_session_expired(exc):
+            raise AWSSessionExpiredError() from exc
+        raise AWSUnavailableError(f"Could not load AWS credentials: {exc}") from exc
     return Identity(
         account=resp["Account"],
         arn=resp["Arn"],

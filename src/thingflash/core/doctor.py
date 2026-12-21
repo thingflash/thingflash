@@ -10,6 +10,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from thingflash.aws import bootstrap, iam, permissions, probe, sts
 from thingflash.aws.session import (
     AWSConfigError,
+    AWSSessionExpiredError,
     AWSUnavailableError,
     SimulateNotAllowedError,
     build_session,
@@ -173,7 +174,7 @@ def _check_aws_identity(
     try:
         session = build_session(profile=target.profile, region=target.region)
         identity = sts.get_caller_identity(session)
-    except (AWSUnavailableError, AWSConfigError) as exc:
+    except (AWSUnavailableError, AWSConfigError, AWSSessionExpiredError) as exc:
         return Check("aws-identity", WARN, exc.message, hint=exc.hint), None, None
     detail = f"account {identity.account} ({_short_arn(identity.arn)}) in {target.region}"
     return Check("aws-identity", OK, detail), session, identity

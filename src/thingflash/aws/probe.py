@@ -13,7 +13,12 @@ from typing import Any
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
-from thingflash.aws.session import AWSUnavailableError, make_client
+from thingflash.aws.session import (
+    AWSSessionExpiredError,
+    AWSUnavailableError,
+    is_session_expired,
+    make_client,
+)
 
 PROBE_NAME = "thingflash-permission-probe"
 DENIED_CODES = frozenset(
@@ -75,10 +80,8 @@ class ProbeResult:
 
 
 def run_probes(session: boto3.session.Session, probes: tuple[Probe, ...] = PROBES) -> ProbeResult:
-    """Raises AWSUnavailableError for anything that is not a clear allow/deny.
-
-    Expired or invalid credentials surface as ClientError/BotoCoreError causes so the
-    CLI can print its single "session expired" line.
+    """Raises AWSUnavailableError for anything that is not a clear allow/deny,
+    and AWSSessionExpiredError when the credentials have expired.
     """
     result = ProbeResult()
     clients: dict[str, Any] = {}
@@ -90,6 +93,8 @@ def run_probes(session: boto3.session.Session, probes: tuple[Probe, ...] = PROBE
             probe.call(client)
         except ClientError as exc:
             code = str(exc.response.get("Error", {}).get("Code", ""))
+            if is_session_expired(exc):
+                raise AWSSessionExpiredError() from exc
             if code in DENIED_CODES:
                 result.denied.append(probe.action)
             elif code in probe.allowed_codes:
@@ -101,6 +106,8 @@ def run_probes(session: boto3.session.Session, probes: tuple[Probe, ...] = PROBE
                     hint="Try again in a moment.",
                 ) from exc
         except BotoCoreError as exc:
+            if is_session_expired(exc):
+                raise AWSSessionExpiredError() from exc
             raise AWSUnavailableError(
                 f"Could not check {probe.action}: {exc}",
                 hint="Check your network connection and try again.",
