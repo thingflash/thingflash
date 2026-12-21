@@ -1,8 +1,12 @@
-<p align="center"><img src="images/banner1.png" alt="ThingFlash" width="820"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/thingflash/thingflash/main/images/banner1.png" alt="ThingFlash" width="820"></p>
 
 <h1 align="center">ThingFlash</h1>
-<p align="center"><strong>A simpler path from devices to AWS IoT Core.</strong></p>
-<p align="center"><a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache 2.0"></a> <img src="https://img.shields.io/badge/status-early%20development-orange" alt="Early development"></p>
+
+<p align="center">
+  <a href="https://pypi.org/project/thingflash/"><img src="https://img.shields.io/pypi/v/thingflash" alt="PyPI version"></a>
+  <a href="https://pypi.org/project/thingflash/"><img src="https://img.shields.io/pypi/pyversions/thingflash" alt="Python versions"></a>
+  <a href="https://github.com/<user>/<repo>/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache 2.0"></a>
+</p>
 
 ThingFlash is an open-source CLI for defining AWS IoT projects in `thingflash.yaml`. It is designed to provision resources and connect devices such as ESP32s and Raspberry Pis through one workflow.
 
