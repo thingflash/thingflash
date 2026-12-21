@@ -67,7 +67,6 @@ ACTION_GROUPS: dict[str, list[str]] = {
 
 REQUIRED_ACTIONS: list[str] = [action for actions in ACTION_GROUPS.values() for action in actions]
 
-DIAGNOSTICS_ACTIONS = ["iam:SimulatePrincipalPolicy"]
 POLICY_NAME = "ThingFlashDeploy"
 _SID_BY_GROUP: dict[str, str] = {
     "iot": "ThingFlashIoT",
@@ -78,21 +77,15 @@ _SID_BY_GROUP: dict[str, str] = {
 
 
 def build_policy_document() -> dict[str, object]:
-    statements: list[dict[str, object]] = [
-        {
-            "Sid": _SID_BY_GROUP[group],
-            "Effect": "Allow",
-            "Action": list(actions),
-            "Resource": "*",
-        }
-        for group, actions in ACTION_GROUPS.items()
-    ]
-    statements.append(
-        {
-            "Sid": "ThingFlashDiagnostics",
-            "Effect": "Allow",
-            "Action": list(DIAGNOSTICS_ACTIONS),
-            "Resource": "*",
-        }
-    )
-    return {"Version": "2012-10-17", "Statement": statements}
+    return {
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Sid": _SID_BY_GROUP[group],
+                "Effect": "Allow",
+                "Action": list(actions),
+                "Resource": "*",
+            }
+            for group, actions in ACTION_GROUPS.items()
+        ],
+    }

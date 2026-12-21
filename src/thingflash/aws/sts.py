@@ -28,14 +28,33 @@ class Identity:
     user_id: str
 
 
+ROOT = "root"
+
+
 @dataclass
 class Principal:
-    type: str  # "user" | "role"
+    type: str  # "user" | "role" | "root"
     name: str
+
+    @property
+    def is_root(self) -> bool:
+        return self.type == ROOT
 
 
 def parse_principal(arn: str) -> Principal | None:
-    resource = arn.split(":", 5)[-1]
+    """Caller ARN -> the IAM user/role to attach policies to (PrincipalType/Name).
+
+    arn:aws:iam::1:user/path/alice               -> user alice
+    arn:aws:sts::1:assumed-role/DeployRole/sess  -> role DeployRole
+    arn:aws:iam::1:root                          -> root
+    Anything else (federated users, malformed ARNs) -> None.
+    """
+    parts = arn.split(":", 5)
+    if len(parts) != 6 or parts[0] != "arn":
+        return None
+    resource = parts[5]
+    if resource == ROOT:
+        return Principal(ROOT, ROOT)
     if resource.startswith("user/"):
         return Principal("user", resource.split("/")[-1])
     if resource.startswith("assumed-role/"):

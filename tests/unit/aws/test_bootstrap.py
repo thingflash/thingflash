@@ -23,7 +23,26 @@ def test_template_grants_every_required_action() -> None:
     assert policy["Type"] == "AWS::IAM::ManagedPolicy"
     granted = {a for s in policy["Properties"]["PolicyDocument"]["Statement"] for a in s["Action"]}
     assert set(permissions.REQUIRED_ACTIONS) <= granted
-    assert "iam:SimulatePrincipalPolicy" in granted
+
+
+def test_template_lets_iam_users_sign_in_by_default() -> None:
+    template = yaml.safe_load(bootstrap.render_template())
+    param = template["Parameters"]["AllowConsoleSignIn"]
+    assert param["Default"] == "true"
+    group = template["Resources"]["ThingFlashSignInGroup"]
+    assert group["Condition"] == "AttachSignIn"
+    arn = group["Properties"]["ManagedPolicyArns"][0]["Fn::Sub"]
+    assert arn.endswith(":iam::aws:policy/SignInLocalDevelopmentAccess")
+    # Only for IAM users (roles cannot use `aws login`).
+    condition = template["Conditions"]["AttachSignIn"]["Fn::And"]
+    assert {"Condition": "IsUser"} in condition
+
+
+def test_template_key_is_versioned_per_release() -> None:
+    from thingflash import __version__
+
+    assert f"bootstrap/{__version__}/bootstrap.yaml" == bootstrap.TEMPLATE_KEY
+    assert bootstrap.DEFAULT_TEMPLATE_URL.endswith(bootstrap.TEMPLATE_KEY)
 
 
 def test_template_has_no_yaml_anchors() -> None:
@@ -41,7 +60,7 @@ def test_quick_create_url_prefills_stack() -> None:
     params = {k: v[0] for k, v in parse_qs(fragment.split("?", 1)[1]).items()}
     assert params == {
         "templateURL": "https://b.s3.amazonaws.com/t.yaml",
-        "stackName": "ThingFlashBootstrap-alice",
+        "stackName": "thingflash-alice",
         "param_PrincipalType": "user",
         "param_PrincipalName": "alice",
     }
@@ -49,7 +68,22 @@ def test_quick_create_url_prefills_stack() -> None:
 
 def test_stack_name_is_sanitized() -> None:
     name = bootstrap.stack_name(Principal("user", "dev.ops+alice@corp"))
-    assert name == "ThingFlashBootstrap-dev-ops-alice-corp"
+    assert name == "thingflash-dev-ops-alice-corp"
+
+
+def test_quick_create_url_for_assumed_role() -> None:
+    url = bootstrap.quick_create_url(
+        "us-east-1", Principal("role", "DeployRole"), url="https://b.s3.amazonaws.com/t.yaml"
+    )
+    params = {k: v[0] for k, v in parse_qs(urlsplit(url).fragment.split("?", 1)[1]).items()}
+    assert params["param_PrincipalType"] == "role"
+    assert params["param_PrincipalName"] == "DeployRole"
+    assert params["stackName"] == "thingflash-DeployRole"
+
+
+def test_quick_create_url_refuses_root() -> None:
+    with pytest.raises(ValueError):
+        bootstrap.quick_create_url("us-east-1", Principal("root", "root"))
 
 
 def test_template_url_env_override(monkeypatch: pytest.MonkeyPatch) -> None:

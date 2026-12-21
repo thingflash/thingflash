@@ -2,6 +2,7 @@ from pathlib import Path
 
 import pytest
 
+from thingflash.aws.probe import ProbeResult
 from thingflash.aws.session import (
     AWSConfigError,
     AWSUnavailableError,
@@ -23,6 +24,15 @@ def _fake_identity(_session: object) -> Identity:
     return Identity(account="123456789012", arn=_ARN, user_id="AIDAEXAMPLE")
 
 
+_ALL = ["iot:DescribeEndpoint", "iot:ListTopicRules", "iam:GetRole"]
+
+
+def _probes(monkeypatch: pytest.MonkeyPatch, *, denied: list[str] | None = None) -> None:
+    denied = denied or []
+    result = ProbeResult(allowed=[a for a in _ALL if a not in denied], denied=denied)
+    monkeypatch.setattr(doctor.probe, "run_probes", lambda _session: result)
+
+
 def test_doctor_flags_missing_manifest(tmp_path: Path) -> None:
     checks = {c.name: c for c in doctor.run_checks(tmp_path, skip_aws=True)}
     assert checks["manifest"].status == doctor.FAIL
@@ -41,9 +51,7 @@ def test_doctor_local_only_passes(tmp_path: Path) -> None:
 def test_doctor_aws_all_allowed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _init(tmp_path)
     monkeypatch.setattr(doctor.sts, "get_caller_identity", _fake_identity)
-    monkeypatch.setattr(
-        doctor.iam, "simulate", lambda s, arn, actions, **k: {a: True for a in actions}
-    )
+    _probes(monkeypatch)
     checks = {c.name: c for c in doctor.run_checks(tmp_path)}
     assert checks["aws-identity"].status == doctor.OK
     assert "123456789012" in checks["aws-identity"].detail
@@ -55,26 +63,37 @@ def test_doctor_aws_denied_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     _init(tmp_path)
     monkeypatch.setattr(doctor.sts, "get_caller_identity", _fake_identity)
 
-    def fake_simulate(_s: object, _arn: str, actions: list[str], **_k: object) -> dict[str, bool]:
-        return {a: a != "iam:CreateRole" for a in actions}
-
-    monkeypatch.setattr(doctor.iam, "simulate", fake_simulate)
+    _probes(monkeypatch, denied=["iam:GetRole"])
     checks = {c.name: c for c in doctor.run_checks(tmp_path)}
     assert checks["aws-permissions"].status == doctor.FAIL
-    assert "iam:CreateRole" in checks["aws-permissions"].detail
+    assert "iam:GetRole" in checks["aws-permissions"].detail
+    assert "1 of 3" in checks["aws-permissions"].detail
     assert doctor.has_failures(list(checks.values()))
 
 
-def test_doctor_aws_cannot_self_check_warns(
+def test_doctor_permission_check_does_not_need_simulation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _init(tmp_path)
     monkeypatch.setattr(doctor.sts, "get_caller_identity", _fake_identity)
 
-    def raise_denied(*_a: object, **_k: object) -> dict[str, bool]:
-        raise SimulateNotAllowedError("cannot self-check", hint="grant simulate")
+    def no_simulate(*_a: object, **_k: object) -> dict[str, bool]:
+        raise SimulateNotAllowedError("denied")
 
-    monkeypatch.setattr(doctor.iam, "simulate", raise_denied)
+    monkeypatch.setattr(doctor.iam, "simulate", no_simulate)
+    _probes(monkeypatch)
+    checks = {c.name: c for c in doctor.run_checks(tmp_path)}
+    assert checks["aws-permissions"].status == doctor.OK
+
+
+def test_doctor_probe_error_warns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _init(tmp_path)
+    monkeypatch.setattr(doctor.sts, "get_caller_identity", _fake_identity)
+
+    def flaky(_session: object) -> ProbeResult:
+        raise AWSUnavailableError("Could not check iot:DescribeEndpoint", hint="retry")
+
+    monkeypatch.setattr(doctor.probe, "run_probes", flaky)
     checks = {c.name: c for c in doctor.run_checks(tmp_path)}
     assert checks["aws-permissions"].status == doctor.WARN
     assert not doctor.has_failures(list(checks.values()))
@@ -171,32 +190,14 @@ def test_denied_permissions_carry_quick_create_link(
 ) -> None:
     _init(tmp_path)
     monkeypatch.setattr(doctor.sts, "get_caller_identity", _fake_identity)
-    monkeypatch.setattr(
-        doctor.iam, "simulate", lambda s, arn, actions, **k: {a: False for a in actions}
-    )
+    _probes(monkeypatch, denied=_ALL)
     perm = doctor.find(doctor.run_checks(tmp_path), "aws-permissions")
     assert perm is not None and perm.status == doctor.FAIL
+    assert "no ThingFlash permissions yet" in perm.detail
     assert perm.fixable
     assert perm.url is not None
     assert "us-east-1.console.aws.amazon.com/cloudformation" in perm.url
     assert "param_PrincipalName=alice" in perm.url
-
-
-def test_new_user_without_simulate_is_fixable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _init(tmp_path)
-    monkeypatch.setattr(doctor.sts, "get_caller_identity", _fake_identity)
-
-    def raise_denied(*_a: object, **_k: object) -> dict[str, bool]:
-        raise SimulateNotAllowedError("denied")
-
-    monkeypatch.setattr(doctor.iam, "simulate", raise_denied)
-    checks = doctor.run_checks(tmp_path)
-    perm = doctor.find(checks, "aws-permissions")
-    assert perm is not None and perm.status == doctor.WARN
-    assert perm.url is not None
-    assert doctor.permissions_need_fix(checks)
 
 
 def test_root_identity_warns_without_link(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -216,9 +217,7 @@ def test_sso_role_gets_hint_instead_of_link(
     _init(tmp_path)
     arn = "arn:aws:sts::123456789012:assumed-role/AWSReservedSSO_Dev_abc123/alice"
     monkeypatch.setattr(doctor.sts, "get_caller_identity", _identity_with(arn))
-    monkeypatch.setattr(
-        doctor.iam, "simulate", lambda s, arn, actions, **k: {a: False for a in actions}
-    )
+    _probes(monkeypatch, denied=_ALL)
     perm = doctor.find(doctor.run_checks(tmp_path), "aws-permissions")
     assert perm is not None and perm.url is None
     assert perm.hint is not None and "permission set" in perm.hint
@@ -234,9 +233,7 @@ def test_unverified_hosted_template_gives_upload_steps_not_link(
 ) -> None:
     _init(tmp_path)
     monkeypatch.setattr(doctor.sts, "get_caller_identity", _fake_identity)
-    monkeypatch.setattr(
-        doctor.iam, "simulate", lambda s, arn, actions, **k: {a: False for a in actions}
-    )
+    _probes(monkeypatch, denied=_ALL)
     monkeypatch.setattr(doctor.bootstrap, "hosted_template_matches", lambda url=None: False)
     perm = doctor.find(doctor.run_checks(tmp_path), "aws-permissions")
     assert perm is not None and perm.fixable
@@ -244,3 +241,40 @@ def test_unverified_hosted_template_gives_upload_steps_not_link(
     assert perm.hint is not None
     assert "permissions --template" in perm.hint
     assert "PrincipalName=alice" in perm.hint
+
+
+@pytest.mark.parametrize(
+    ("arn", "source", "attach"),
+    [
+        (_ARN, _ARN, "iam:AttachUserPolicy"),
+        (
+            "arn:aws:sts::123456789012:assumed-role/DevRole/alice",
+            "arn:aws:iam::123456789012:role/DevRole",
+            "iam:AttachRolePolicy",
+        ),
+    ],
+)
+def test_can_write_iam_simulates_the_right_principal(
+    monkeypatch: pytest.MonkeyPatch, arn: str, source: str, attach: str
+) -> None:
+    seen: list[tuple[str, list[str]]] = []
+
+    def fake_simulate(_s: object, src: str, actions: list[str], **_k: object) -> dict[str, bool]:
+        seen.append((src, actions))
+        return {a: True for a in actions}
+
+    monkeypatch.setattr(doctor.iam, "simulate", fake_simulate)
+    identity = Identity(account="123456789012", arn=arn, user_id="X")
+    assert doctor.can_write_iam(object(), identity)  # type: ignore[arg-type]
+    assert seen == [(source, ["iam:CreatePolicy", attach])]
+
+
+def test_can_write_iam_is_false_when_unsure(monkeypatch: pytest.MonkeyPatch) -> None:
+    def denied(*_a: object, **_k: object) -> dict[str, bool]:
+        raise SimulateNotAllowedError("denied")
+
+    monkeypatch.setattr(doctor.iam, "simulate", denied)
+    identity = Identity(account="123456789012", arn=_ARN, user_id="X")
+    assert not doctor.can_write_iam(object(), identity)  # type: ignore[arg-type]
+    root = Identity(account="123456789012", arn="arn:aws:iam::123456789012:root", user_id="X")
+    assert not doctor.can_write_iam(object(), root)  # type: ignore[arg-type]
