@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-22
+
 ### Added
 
 - **Sign in without access keys.** `thingflash login` wraps `aws login` (AWS CLI
