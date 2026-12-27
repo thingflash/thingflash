@@ -60,7 +60,7 @@ jobs:
       - name: Packaged template must be current
         run: diff <(python -m thingflash.aws.bootstrap) "$FILE"
 
-      - uses: aws-actions/configure-aws-credentials@v5
+      - uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ vars.BOOTSTRAP_PUBLISH_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
